@@ -72,4 +72,5 @@ test {
     _ = @import("player/dc_player.zig");
     _ = @import("gfx/prop_renderer.zig");
     _ = @import("gfx/glb.zig");
+    _ = @import("gfx/palette.zig");
 }

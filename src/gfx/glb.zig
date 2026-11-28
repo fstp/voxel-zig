@@ -23,6 +23,9 @@ pub const RawVertex = struct {
     /// TEXCOORD_0 verbatim (glTF convention: v = 0 is the top row of the image, which is also
     /// how an unflipped stb_image load lays rows out, so the two agree without a flip).
     uv: [2]f32 = .{ 0, 0 },
+    /// Index into Mesh.material_names. The material name is what lets the importer choose an
+    /// explicit palette entry and decide which parts of a tree move in the wind.
+    mat: u16 = 0,
 };
 
 pub const MimeType = enum { jpeg, png, unknown };
@@ -41,14 +44,29 @@ pub const Mesh = struct {
     albedo: ?Image = null,
     /// Tangent-space normal map of the first primitive whose material names a `normalTexture`.
     normal: ?Image = null,
+    /// Packed occlusion/roughness/metallic map (glTF `metallicRoughnessTexture`: G = roughness,
+    /// B = metallic; Poly Haven's ARM also uses R = occlusion). Linear data, never sRGB.
+    arm: ?Image = null,
+    /// Material name per primitive, owned by this Mesh. Empty strings for unnamed materials.
+    material_names: std.ArrayList([]u8) = .empty,
 
     pub fn deinit(self: *Mesh, alloc: std.mem.Allocator) void {
         self.verts.deinit(alloc);
         self.idx.deinit(alloc);
         if (self.albedo) |img| alloc.free(img.bytes);
         if (self.normal) |img| alloc.free(img.bytes);
+        if (self.arm) |img| alloc.free(img.bytes);
+        for (self.material_names.items) |name| alloc.free(name);
+        self.material_names.deinit(alloc);
         self.albedo = null;
         self.normal = null;
+        self.arm = null;
+    }
+
+    /// The material name for a vertex, or "" when the primitive was unnamed.
+    pub fn materialName(self: *const Mesh, index: u16) []const u8 {
+        if (index >= self.material_names.items.len) return "";
+        return self.material_names.items[index];
     }
 
     pub fn triangleCount(self: Mesh) usize {
@@ -267,9 +285,11 @@ pub fn parse(alloc: std.mem.Allocator, bytes: []const u8, lin: f32) !Mesh {
             // baseColorTexture but no factor is white, so vertex colour times albedo is the
             // texture exactly (glTF: the factor multiplies the texture).
             var col: [3]f32 = .{ 0.5, 0.5, 0.5 };
+            var mat_name: []const u8 = "";
             if (materials) |mats| {
                 if (prim.get("material")) |mi| {
                     const mat = mats.array.items[@intCast(mi.integer)].object;
+                    if (mat.get("name")) |n| mat_name = n.string;
                     var factor: ?[3]f32 = null;
                     var textured = false;
                     if (mat.get("pbrMetallicRoughness")) |pbr| {
@@ -288,6 +308,15 @@ pub fn parse(alloc: std.mem.Allocator, bytes: []const u8, lin: f32) !Mesh {
                                 if (out.albedo == null) out.albedo = img else alloc.free(img.bytes);
                             }
                         }
+                        // The packed metallic/roughness map: glTF stores roughness in G and
+                        // metallic in B; an ARM export also puts occlusion in R. It is data,
+                        // not colour, so the caller uploads it as RGBA8.
+                        if (pbr.object.get("metallicRoughnessTexture")) |mrt| {
+                            const tex_idx: usize = @intCast(mrt.object.get("index").?.integer);
+                            if (try imageForTexture(alloc, parsed.value, bin, tex_idx)) |img| {
+                                if (out.arm == null) out.arm = img else alloc.free(img.bytes);
+                            }
+                        }
                     }
                     if (mat.get("normalTexture")) |nt| {
                         const tex_idx: usize = @intCast(nt.object.get("index").?.integer);
@@ -298,6 +327,14 @@ pub fn parse(alloc: std.mem.Allocator, bytes: []const u8, lin: f32) !Mesh {
                     col = factor orelse if (textured) .{ 1.0, 1.0, 1.0 } else col;
                 }
             }
+            // One name per primitive, so a vertex can say which part of the asset it belongs to
+            // even when two primitives share a material name.
+            const name_copy = try alloc.dupe(u8, mat_name);
+            out.material_names.append(alloc, name_copy) catch |err| {
+                alloc.free(name_copy);
+                return err;
+            };
+            const prim_mat: u16 = @intCast(out.material_names.items.len - 1);
 
             var pos_count: usize = 0;
             const positions = try readAccessor(3, alloc, parsed.value, bin, pos_idx, &pos_count);
@@ -326,6 +363,7 @@ pub fn parse(alloc: std.mem.Allocator, bytes: []const u8, lin: f32) !Mesh {
                     .nrm = if (normals) |n| n[i] else .{ 0, 1, 0 },
                     .col = col,
                     .uv = if (uvs) |u| u[i] else .{ 0, 0 },
+                    .mat = prim_mat,
                 });
             }
 
@@ -396,30 +434,39 @@ test "GLB parse reads a Kenney tree: 2 primitives, 50 triangles, UVs, no texture
     try std.testing.expect(uv_span > 0.01);
     try std.testing.expect(mesh.albedo == null);
     try std.testing.expect(mesh.normal == null);
+    try std.testing.expect(mesh.arm == null);
+    // Material names survive so the importer can pick a palette entry by part.
+    try std.testing.expectEqualStrings("leafsGreen", mesh.material_names.items[0]);
+    try std.testing.expectEqualStrings("woodBark", mesh.material_names.items[1]);
+    try std.testing.expectEqual(@as(u16, 1), mesh.verts.items[mesh.verts.items.len - 1].mat);
 }
 
-/// Builds a one-triangle GLB with two embedded 4-byte "JPEG" images, entirely in a stack buffer,
-/// so the texture resolution path is exercised without embedding a 1.5 MB asset in the binary.
-/// Layout of the BIN chunk: positions 0..36, uvs 36..60, normal image 60..64, albedo image 64..68.
+/// Builds a one-triangle GLB with three embedded 4-byte "JPEG" images, entirely in a stack buffer,
+/// so the texture and ARM resolution path is exercised without embedding a 1.5 MB asset in the binary.
+/// Layout of the BIN chunk: positions 0..36, uvs 36..60, normal image 60..64, albedo image 64..68,
+/// ARM image 68..72.
 fn buildMiniGlb(buf: []u8) []const u8 {
     const json =
-        \\{"asset":{"version":"2.0"},"buffers":[{"byteLength":68}],
+        \\{"asset":{"version":"2.0"},"buffers":[{"byteLength":72}],
         \\"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},
         \\{"buffer":0,"byteOffset":36,"byteLength":24},
         \\{"buffer":0,"byteOffset":60,"byteLength":4},
-        \\{"buffer":0,"byteOffset":64,"byteLength":4}],
+        \\{"buffer":0,"byteOffset":64,"byteLength":4},
+        \\{"buffer":0,"byteOffset":68,"byteLength":4}],
         \\"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
         \\{"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"}],
-        \\"materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":1}},
+        \\"materials":[{"name":"testMat","pbrMetallicRoughness":{"baseColorTexture":{"index":1},
+        \\"metallicRoughnessTexture":{"index":2}},
         \\"normalTexture":{"index":0}}],
-        \\"textures":[{"source":0},{"source":1}],
+        \\"textures":[{"source":0},{"source":1},{"source":2}],
         \\"images":[{"mimeType":"image/jpeg","bufferView":2},
-        \\{"mimeType":"image/jpeg","bufferView":3}],
+        \\{"mimeType":"image/jpeg","bufferView":3},
+        \\{"mimeType":"image/jpeg","bufferView":4}],
         \\"meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1},"material":0}]}]}
     ;
     const json_pad = (4 - json.len % 4) % 4;
     const json_len = json.len + json_pad;
-    const bin_len: usize = 68;
+    const bin_len: usize = 72;
     const total = 12 + 8 + json_len + 8 + bin_len;
 
     var w: usize = 0;
@@ -463,6 +510,8 @@ fn buildMiniGlb(buf: []u8) []const u8 {
     w += 4;
     @memcpy(buf[w..][0..4], &[_]u8{ 0xFF, 0xD8, 0x02, 0xD9 }); // albedo, bufferView 3
     w += 4;
+    @memcpy(buf[w..][0..4], &[_]u8{ 0xFF, 0xD8, 0x03, 0xD9 }); // ARM, bufferView 4
+    w += 4;
     return buf[0..w];
 }
 
@@ -482,11 +531,15 @@ test "GLB parse resolves baseColorTexture and normalTexture through images[].buf
 
     const albedo = mesh.albedo orelse return error.MissingAlbedo;
     const normal = mesh.normal orelse return error.MissingNormal;
+    const arm = mesh.arm orelse return error.MissingArm;
     try std.testing.expectEqual(MimeType.jpeg, albedo.mime);
     try std.testing.expectEqual(MimeType.jpeg, normal.mime);
+    try std.testing.expectEqual(MimeType.jpeg, arm.mime);
     try std.testing.expectEqual(@as(usize, 4), albedo.bytes.len);
     try std.testing.expectEqual(@as(u8, 0xFF), albedo.bytes[0]);
     try std.testing.expectEqual(@as(u8, 0xD8), albedo.bytes[1]);
     try std.testing.expectEqual(@as(u8, 2), albedo.bytes[2]); // bufferView 3 = albedo
     try std.testing.expectEqual(@as(u8, 1), normal.bytes[2]); // bufferView 2 = normal
+    try std.testing.expectEqual(@as(u8, 3), arm.bytes[2]); // bufferView 4 = ARM
+    try std.testing.expectEqualStrings("testMat", mesh.materialName(0));
 }

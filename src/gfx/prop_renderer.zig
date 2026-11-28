@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const glb = @import("glb.zig");
+pub const palette = @import("palette.zig");
 
 /// Tiling rock detail normal, ambientCG Rock030 (CC0, no attribution), downscaled to 512 and
 /// re-encoded so the binary carries 176 KB instead of 2.5 MB. ADR 0050.
@@ -136,21 +137,39 @@ fn buildTree(alloc: std.mem.Allocator, trunk_sides: usize, cone_sides: usize, co
 }
 
 /// A flattened low-poly boulder.
-fn appendTransformed(dst: *MeshData, src: *const MeshData, alloc: std.mem.Allocator, t: Prop, origin_x: f32, origin_z: f32) !void {
+const WindProfile = struct { rigid: f32, pivot: f32 };
+
+/// The imported-tree counterpart of the procedural canopy's per-cone rigid/pivot pair: the whole
+/// foliage band bends from one pivot at its base, with rigidity rising toward the top. Trunk and
+/// branch vertices stay rigid (rigid = 0) just like the procedural trunk.
+fn windForVertex(is_foliage: bool, y: f32, foliage_lo: f32, foliage_hi: f32, pivot_y: f32) WindProfile {
+    if (!is_foliage) return .{ .rigid = 0.0, .pivot = 0.0 };
+    const t = if (foliage_hi > foliage_lo)
+        std.math.clamp((y - foliage_lo) / (foliage_hi - foliage_lo), 0.0, 1.0)
+    else
+        0.0;
+    return .{ .rigid = 0.30 + 0.64 * t, .pivot = pivot_y };
+}
+
+fn appendTransformed(dst: *MeshData, src: *const MeshData, alloc: std.mem.Allocator, t: Prop) !void {
     const c = @cos(t.yaw);
     const s = @sin(t.yaw);
+    // The per-tree vertex shader multiplies a_col by this tint factor. The aggregate is one
+    // identity instance, so bake the same factor here or every far tree changes shade at the
+    // 55 m cutoff.
+    const tint = 0.80 + 0.45 * t.tint;
     const base: u32 = @intCast(dst.verts.items.len);
     for (src.verts.items) |v| {
         const p = [3]f32{ v.pos[0] * t.scale, v.pos[1] * t.scale, v.pos[2] * t.scale };
         const n = [3]f32{ v.nrm[0] * c - v.nrm[2] * s, v.nrm[1], v.nrm[0] * s + v.nrm[2] * c };
         try dst.verts.append(alloc, .{
             .pos = .{
-                t.pos[0] + p[0] * c - p[2] * s - origin_x,
+                t.pos[0] + p[0] * c - p[2] * s,
                 t.pos[1] + p[1],
-                t.pos[2] + p[0] * s + p[2] * c - origin_z,
+                t.pos[2] + p[0] * s + p[2] * c,
             },
             .nrm = n,
-            .col = v.col,
+            .col = .{ v.col[0] * tint, v.col[1] * tint, v.col[2] * tint },
             .rigid = 0.0,
             .pivot = 0.0,
             .uv = v.uv,
@@ -377,8 +396,13 @@ const fragment_src: [:0]const u8 =
     \\uniform float u_rock_nrm_strength;
     \\uniform sampler2D u_albedo_tex;
     \\uniform sampler2D u_normal_tex;
+    \\uniform sampler2D u_arm_tex;
     \\uniform float u_albedo_on;
     \\uniform float u_normal_on;
+    \\uniform float u_arm_on;
+    \\uniform float u_arm_rough_scale;
+    \\uniform float u_arm_rough_bias;
+    \\uniform float u_spec_strength;
     \\out vec4 frag;
     \\mat2 rockRot(float a) { return mat2(cos(a), -sin(a), sin(a), cos(a)); }
     \\vec3 rockTexture(vec3 world, vec3 n, vec3 view) {
@@ -477,6 +501,33 @@ const fragment_src: [:0]const u8 =
     \\    vec3 tn = texture(u_normal_tex, v_uv).xyz * 2.0 - 1.0;
     \\    return normalize(t * tn.x + b * tn.y + n * tn.z);
     \\}
+    \\// GGX specular from the packed ARM map. glTF puts roughness in G; this asset's map is a
+    \\// uniformly rough moon rock, so `u_arm_rough_scale`/`bias` recentre the stored range onto a
+    \\// lobe that is visible at grazing angles without turning the rock into plastic. The term is
+    \\// gated by u_arm_on, so every non-ARM draw is byte-identical to the old shading.
+    \\vec3 armSpecular(vec3 n, float shadow) {
+    \\    float stored = texture(u_arm_tex, v_uv).g;
+    \\    float rough = clamp(stored * u_arm_rough_scale + u_arm_rough_bias, 0.08, 1.0);
+    \\    vec3 V = normalize(u_eye - v_world);
+    \\    vec3 H = normalize(V + u_sun_dir);
+    \\    float ndl_s = max(dot(n, u_sun_dir), 0.0);
+    \\    float ndv = max(dot(n, V), 1e-4);
+    \\    float ndh = max(dot(n, H), 0.0);
+    \\    float vdh = max(dot(V, H), 0.0);
+    \\    float a = max(rough * rough, 0.0025);
+    \\    float a2 = a * a;
+    \\    float denom = ndh * ndh * (a2 - 1.0) + 1.0;
+    \\    float D = a2 / (3.14159265 * denom * denom);
+    \\    float k = a * 0.5;
+    \\    float G = (ndv / (ndv * (1.0 - k) + k)) * (ndl_s / (ndl_s * (1.0 - k) + k));
+    \\    // A small F0 is kept because a Fresnel-only term vanishes on the camera-facing faces and
+    \\    // the calibration target was "visible sheen on the sunlit faces, no shift on the default
+    \\    // path". At normal incidence this adds only a few levels; the visible change is the
+    \\    // grazing/highlight term.
+    \\    float F = 0.04 + 0.96 * pow(1.0 - vdh, 5.0);
+    \\    float spec = (D * G * F) / max(4.0 * ndv * ndl_s, 1e-4);
+    \\    return u_sun_colour * (spec * u_spec_strength * shadow);
+    \\}
     \\void main() {
     \\    vec3 n = normalize(v_nrm);
     \\    if (!gl_FrontFacing) n = -n;
@@ -497,7 +548,8 @@ const fragment_src: [:0]const u8 =
     \\    // The GLB albedo is sRGB data in an SRGB8_ALPHA8 texture, so the sampler returns linear
     \\    // values and multiplying the (white) vertex colour keeps the linear pipeline intact.
     \\    if (u_albedo_on > 0.5) albedo = v_col * texture(u_albedo_tex, v_uv).rgb;
-    \\    vec3 c = albedo * (amb * 2.0 + u_sun_colour * ndl * 0.85 * shadow) * 0.20;
+    \\    vec3 spec = u_arm_on > 0.5 ? armSpecular(n, shadow) : vec3(0.0);
+    \\    vec3 c = albedo * (amb * 2.0 + u_sun_colour * ndl * 0.85 * shadow) * 0.20 + spec;
     \\    c = clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);
     \\    vec3 outc = pow(max(c, 0.0), vec3(0.4545));
     \\    vec3 ray = v_world - u_eye;
@@ -556,6 +608,12 @@ const MAX_PER_LOD: usize = 256;
 const MAX_TREE_STATE: usize = 512;
 const MAX_AGGREGATES: usize = 64;
 const MAX_AGG_TREES: usize = 32;
+
+/// Triangle counts of `buildTree` at the three LOD settings in `init`, and of the mesh the
+/// far-field aggregate merges. The import replaces a tier only when it is at or under that
+/// tier's budget, so an imported tree can never make a far LOD more expensive.
+pub const TREE_PROC_TRIS = [3]usize{ 84, 76, 70 };
+pub const TREE_AGGREGATE_TRIS: usize = 84;
 
 const Aggregate = struct {
     mesh: Mesh = .{},
@@ -635,7 +693,19 @@ pub const PropRenderer = struct {
     rock_glb_on: bool = false,
     rock_glb_albedo: u32 = 0,
     rock_glb_normal: u32 = 0,
+    rock_glb_arm: u32 = 0,
+    rock_use_arm: bool = true,
     nrm_diag_done: bool = false,
+    /// Imported tree geometry (VOXEL_TREE_GLB), kept in CPU form so the far aggregate merges the
+    /// same mesh the near trees draw. `imported_tree_lods[lod]` is true when the import is at or
+    /// under that procedural LOD's triangle budget; the aggregate uses it when it is at or under
+    /// the 84-triangle aggregate source budget.
+    imported_tree: MeshData = .{},
+    imported_tree_valid: bool = false,
+    imported_tree_lods: [3]bool = .{ false, false, false },
+    imported_tree_aggregate: bool = false,
+    imported_tree_tris: usize = 0,
+    imported_tree_foliage: usize = 0,
     /// Imported hero prop (VOXEL_HERO_GLB): albedo on texture unit 3, tangent normal on unit 4.
     hero_mesh: Mesh = .{},
     hero_instances: u32 = 0,
@@ -645,11 +715,20 @@ pub const PropRenderer = struct {
     hero_sel_eye: Vec3 = Vec3.init(0, 0, 0),
     albedo_tex: u32 = 0,
     normal_tex: u32 = 0,
+    /// Packed ARM map of the hero GLB on texture unit 8. Roughness in G; only sampled when
+    /// u_arm_on is set, so every other draw stays on the old shading path.
+    arm_tex: u32 = 0,
     /// Verification aid: VOXEL_HERO_NORMAL=0 renders the same rock with the normal map off, so a
     /// screenshot pair isolates the tangent-space relief from the albedo and the geometry.
     hero_use_normal: bool = true,
+    /// VOXEL_HERO_ARM=0 renders the hero rock without the ARM specular term.
+    hero_use_arm: bool = true,
+    spec_strength: f32 = 1.5,
+    arm_rough_scale: f32 = 0.45,
+    arm_rough_bias: f32 = 0.0,
     albedo_size: [2]u32 = .{ 0, 0 },
     normal_size: [2]u32 = .{ 0, 0 },
+    arm_size: [2]u32 = .{ 0, 0 },
     /// Owner copy of the scatter's rock list: hero selection indexes it without the caller
     /// having to hand the slice in every frame, and a patch swap replaces it wholesale.
     rocks: std.ArrayList(Prop) = .empty,
@@ -746,11 +825,13 @@ pub const PropRenderer = struct {
     pub fn deinit(self: *PropRenderer, alloc: std.mem.Allocator) void {
         self.rocks.deinit(alloc);
         self.hero_rest.deinit(alloc);
+        self.imported_tree.deinit(alloc);
         self.clearAggregates();
         if (self.hero_mesh.vao != 0) destroyMesh(&self.hero_mesh);
         if (self.hero_instances != 0) gl.DeleteBuffers(1, @ptrCast(&self.hero_instances));
         if (self.albedo_tex != 0) gl.DeleteTextures(1, @ptrCast(&self.albedo_tex));
         if (self.normal_tex != 0) gl.DeleteTextures(1, @ptrCast(&self.normal_tex));
+        if (self.arm_tex != 0) gl.DeleteTextures(1, @ptrCast(&self.arm_tex));
         self.assets.deinit();
         for (0..3) |i| {
             if (self.tree_instances[i] != 0) gl.DeleteBuffers(1, @ptrCast(&self.tree_instances[i]));
@@ -782,9 +863,12 @@ pub const PropRenderer = struct {
     }
 
     /// Uploads the rock list once per scatter build.
-    /// Replaces the tree LOD0 mesh with an imported GLB (task 13.1). `target_height` scales the
+    /// Replaces the tree mesh with an imported GLB (task 13.1 / 15.1). `target_height` scales the
     /// asset so its bounding box matches the procedural tree, which is what the LOD chooser and the
-    /// aggregate merge assume. Returns the triangle count that was uploaded.
+    /// aggregate merge assume. LOD0 always takes the import; LOD1/LOD2 and the far aggregate take
+    /// it only when it is no more triangles than the procedural mesh they replace, so a light
+    /// import cannot pop back to a cone at 44 m or 55 m while a heavy one still has a proxy.
+    /// Returns the triangle count that was uploaded.
     pub fn replaceTreeMeshFromGlb(
         self: *PropRenderer,
         alloc: std.mem.Allocator,
@@ -792,10 +876,6 @@ pub const PropRenderer = struct {
         path: []const u8,
         target_height: f32,
         lin: f32,
-        /// Per-channel multipliers applied after the gamma decode. Kenney's palette leans cyan
-        /// (leafsGreen 0.16/0.79/0.67) where this engine's foliage is yellow-green, so the blue
-        /// channel is pulled down hard; bark passes through.
-        col_scale: [3]f32,
     ) !usize {
         var glb_mesh = try glb.loadFile(alloc, io, path, lin);
         defer glb_mesh.deinit(alloc);
@@ -809,31 +889,85 @@ pub const PropRenderer = struct {
         }
         const scale = if (hi - lo > 1e-4) target_height / (hi - lo) else 1.0;
 
+        // The wind pivot is the base of the canopy. A tree may have several foliage materials;
+        // use the lowest and highest foliage vertex so the whole canopy bends from one line.
+        var foliage_lo: f32 = std.math.floatMax(f32);
+        var foliage_hi: f32 = -std.math.floatMax(f32);
+        var foliage_count: usize = 0;
+        for (glb_mesh.verts.items) |v| {
+            if (palette.classify(glb_mesh.materialName(v.mat)) == .foliage) {
+                foliage_lo = @min(foliage_lo, v.pos[1]);
+                foliage_hi = @max(foliage_hi, v.pos[1]);
+                foliage_count += 1;
+            }
+        }
+        // No named foliage: fall back to a geometric canopy split rather than leaving an unnamed
+        // tree completely rigid. Everything above 25 % of the height pivots at that line.
+        const unnamed_foliage = foliage_count == 0;
+        if (unnamed_foliage) {
+            foliage_lo = lo + (hi - lo) * 0.25;
+            foliage_hi = hi;
+        }
+        const pivot_y = (foliage_lo - lo) * scale;
+
         var md = MeshData{};
         errdefer md.deinit(alloc);
         try md.verts.ensureTotalCapacity(alloc, glb_mesh.verts.items.len);
         for (glb_mesh.verts.items) |v| {
+            const name = glb_mesh.materialName(v.mat);
+            const kind = palette.classify(name);
+            const is_foliage = kind == .foliage or (unnamed_foliage and v.pos[1] >= foliage_lo);
+            const wind = windForVertex(is_foliage, v.pos[1], foliage_lo, foliage_hi, pivot_y);
             md.verts.appendAssumeCapacity(.{
                 .pos = .{ v.pos[0] * scale, (v.pos[1] - lo) * scale, v.pos[2] * scale },
                 .nrm = v.nrm,
-                .col = .{
-                    @min(v.col[0] * col_scale[0], 1.0),
-                    @min(v.col[1] * col_scale[1], 1.0),
-                    @min(v.col[2] * col_scale[2], 1.0),
-                },
-                .rigid = 0,
-                .pivot = 0,
+                .col = palette.mapLinear(name, v.col),
+                .rigid = wind.rigid,
+                .pivot = wind.pivot,
                 .uv = v.uv,
             });
         }
         try md.idx.appendSlice(alloc, glb_mesh.idx.items);
-
         const tris = md.idx.items.len / 3;
-        const slot = &self.assets.meshes[@intFromEnum(AssetId.tree_lod0)];
-        if (slot.vao != 0) gl.DeleteVertexArrays(1, @ptrCast(&slot.vao));
-        if (slot.vbo != 0) gl.DeleteBuffers(1, @ptrCast(&slot.vbo));
-        if (slot.ebo != 0) gl.DeleteBuffers(1, @ptrCast(&slot.ebo));
-        slot.* = try uploadMesh(alloc, &md, self.tree_instances[0]);
+
+        // LOD0 always takes the import. LOD1/LOD2 only when they stay inside their triangle
+        // budget; otherwise the procedural tier remains the far proxy.
+        self.imported_tree_lods = .{ true, tris <= TREE_PROC_TRIS[1], tris <= TREE_PROC_TRIS[2] };
+        self.imported_tree_aggregate = tris <= TREE_AGGREGATE_TRIS;
+        for (0..3) |lod| {
+            if (!self.imported_tree_lods[lod]) continue;
+            const slot = &self.assets.meshes[@intFromEnum(assetIdForLod(lod))];
+            const mesh = try uploadMesh(alloc, &md, self.tree_instances[lod]);
+            if (slot.vao != 0) destroyMesh(slot);
+            slot.* = mesh;
+        }
+
+        self.imported_tree.deinit(alloc);
+        self.imported_tree = md;
+        self.imported_tree_valid = true;
+        self.imported_tree_tris = tris;
+        self.imported_tree_foliage = foliage_count;
+        for (glb_mesh.material_names.items) |name| {
+            const k = palette.classify(name);
+            if (palette.target(k)) |t| {
+                std.debug.print("tree palette: {s} -> {d:.3}/{d:.3}/{d:.3} (explicit entry, delta 0)\n", .{
+                    name, t[0], t[1], t[2],
+                });
+            } else {
+                std.debug.print("tree palette: {s} -> legacy weights (no palette entry)\n", .{name});
+            }
+        }
+        std.debug.print(
+            "tree glb: {s}: {d} tris, {d} foliage verts, {d:.2} m; imported LOD {d}{d}{d}, aggregate {} (budgets {d}/{d}/{d})\n",
+            .{
+                path, tris, foliage_count, target_height,
+                @intFromBool(self.imported_tree_lods[0]),
+                @intFromBool(self.imported_tree_lods[1]),
+                @intFromBool(self.imported_tree_lods[2]),
+                self.imported_tree_aggregate,
+                TREE_PROC_TRIS[0], TREE_PROC_TRIS[1], TREE_PROC_TRIS[2],
+            },
+        );
         return tris;
     }
 
@@ -859,6 +993,21 @@ pub const PropRenderer = struct {
         const cx = (lo[0] + hi[0]) * 0.5;
         const cz = (lo[2] + hi[2]) * 0.5;
 
+        // Task 15.3: map the texture's mean albedo onto the procedural rock palette instead of
+        // leaving it at white (too dark) or a hardcoded grey. The tint is per-channel because the
+        // photographic diffuse is warmer than the engine's neutral boulder.
+        var albedo_tint = [3]f32{ 1.0, 1.0, 1.0 };
+        if (glb_mesh.albedo) |img| {
+            if (encodedImageMeanLinear(img.bytes)) |mean| {
+                albedo_tint = palette.calibrateTexturedTint(glb_mesh.materialName(0), mean);
+                std.debug.print("hero palette: {s} mean linear {d:.3}/{d:.3}/{d:.3} -> tint {d:.3}/{d:.3}/{d:.3}, mapped mean {d:.3}/{d:.3}/{d:.3} (delta {d:.4})\n", .{
+                    glb_mesh.materialName(0), mean[0], mean[1], mean[2], albedo_tint[0], albedo_tint[1], albedo_tint[2],
+                    mean[0] * albedo_tint[0], mean[1] * albedo_tint[1], mean[2] * albedo_tint[2],
+                    palette.maxChannelDelta(.{ mean[0] * albedo_tint[0], mean[1] * albedo_tint[1], mean[2] * albedo_tint[2] }, palette.ROCK),
+                });
+            }
+        }
+
         var md = MeshData{};
         errdefer md.deinit(alloc);
         try md.verts.ensureTotalCapacity(alloc, glb_mesh.verts.items.len);
@@ -866,7 +1015,7 @@ pub const PropRenderer = struct {
             md.verts.appendAssumeCapacity(.{
                 .pos = .{ (v.pos[0] - cx) * scale, (v.pos[1] - lo[1]) * scale, (v.pos[2] - cz) * scale },
                 .nrm = v.nrm,
-                .col = v.col,
+                .col = .{ v.col[0] * albedo_tint[0], v.col[1] * albedo_tint[1], v.col[2] * albedo_tint[2] },
                 .rigid = 0,
                 .pivot = 0,
                 .uv = v.uv,
@@ -886,11 +1035,14 @@ pub const PropRenderer = struct {
         if (glb_mesh.normal) |img| {
             self.normal_tex = try uploadEncodedTexture(img.bytes, gl.RGBA8, &self.normal_size);
         }
+        if (glb_mesh.arm) |img| {
+            self.arm_tex = try uploadEncodedTexture(img.bytes, gl.RGBA8, &self.arm_size);
+        }
         gl.BindTexture(gl.TEXTURE_2D, 0);
         self.hero_ready = true;
         self.hero_sel_valid = false;
         std.debug.print(
-            "hero glb: {s}: {d} triangles, source {d:.3} x {d:.3} x {d:.3} m, scale {d:.3} -> {d:.2} m wide; albedo {s} {d}x{d}, normal {s} {d}x{d}\n",
+            "hero glb: {s}: {d} triangles, source {d:.3} x {d:.3} x {d:.3} m, scale {d:.3} -> {d:.2} m wide; albedo {s} {d}x{d}, normal {s} {d}x{d}, arm {s} {d}x{d}\n",
             .{
                 path,                                                  tris,
                 hi[0] - lo[0],                                         hi[1] - lo[1],
@@ -898,7 +1050,8 @@ pub const PropRenderer = struct {
                 target_width,                                          if (self.albedo_tex != 0) "yes" else "no",
                 self.albedo_size[0],                                   self.albedo_size[1],
                 if (self.normal_tex != 0) "yes" else "no",             self.normal_size[0],
-                self.normal_size[1],
+                self.normal_size[1],                                   if (self.arm_tex != 0) "yes" else "no",
+                self.arm_size[0],                                      self.arm_size[1],
             },
         );
         return tris;
@@ -1022,9 +1175,9 @@ pub const PropRenderer = struct {
         self.updateHeroSelection(alloc, eye, forward);
         if (self.hero_rock_count > 0) {
             self.begin(view_projection, eye, sun_dir, sun_colour, ambient_sky, ambient_ground, fog_colour, fog_sun, fog_density, fog_height, fog_base, time, shadow);
-            const names = [_][:0]const u8{ "u_albedo_tex", "u_normal_tex" };
-            const units = [_]u32{ 3, 4 };
-            const tex = [_]u32{ self.albedo_tex, self.normal_tex };
+            const names = [_][:0]const u8{ "u_albedo_tex", "u_normal_tex", "u_arm_tex" };
+            const units = [_]u32{ 3, 4, 8 };
+            const tex = [_]u32{ self.albedo_tex, self.normal_tex, self.arm_tex };
             for (names, 0..) |name, i| {
                 self.shader.setInt(name, @intCast(units[i]));
                 gl.ActiveTexture(gl.TEXTURE0 + units[i]);
@@ -1032,6 +1185,10 @@ pub const PropRenderer = struct {
             }
             self.shader.setFloat("u_albedo_on", if (self.albedo_tex != 0) 1.0 else 0.0);
             self.shader.setFloat("u_normal_on", if (self.normal_tex != 0 and self.hero_use_normal) 1.0 else 0.0);
+            self.shader.setFloat("u_arm_on", if (self.arm_tex != 0 and self.hero_use_arm) 1.0 else 0.0);
+            self.shader.setFloat("u_arm_rough_scale", self.arm_rough_scale);
+            self.shader.setFloat("u_arm_rough_bias", self.arm_rough_bias);
+            self.shader.setFloat("u_spec_strength", self.spec_strength);
             self.shader.setFloat("u_rock_tex_enabled", 0.0);
             gl.BindVertexArray(self.hero_mesh.vao);
             gl.DrawElementsInstanced(gl.TRIANGLES, @intCast(self.hero_mesh.index_count), gl.UNSIGNED_INT, 0, @intCast(self.hero_rock_count));
@@ -1121,27 +1278,39 @@ pub const PropRenderer = struct {
         }
         if (cell_count == 0) return;
 
-        var src = try buildTree(alloc, 12, 12, 5);
-        defer src.deinit(alloc);
+        var procedural_src: MeshData = undefined;
+        const use_import = self.imported_tree_valid and self.imported_tree_aggregate;
+        if (!use_import) procedural_src = try buildTree(alloc, 12, 12, 5);
+        defer if (!use_import) procedural_src.deinit(alloc);
+        const src: *const MeshData = if (use_import) &self.imported_tree else &procedural_src;
         // One mesh and one instance buffer for every far cell (ADR 0042): 45 cells used to be 45
         // draw calls in the main pass and 45 more in each shadow cascade. The cells are static for
-        // the life of a patch, so nothing is lost by concatenating them; each cell keeps its own
-        // origin baked into its vertices.
+        // the life of a patch, so nothing is lost by concatenating them; the merged vertices are
+        // written in WORLD space and the single instance is the identity. (The first version
+        // subtracted the cell centre here, from a per-cell instancing design that no longer
+        // existed, and drew the whole far forest around the world origin.)
         var merged = MeshData{};
         defer merged.deinit(alloc);
         var cells_used: usize = 0;
         var merged_trees: usize = 0;
         for (cells[0..cell_count]) |cell| {
             if (cell.count == 0) continue;
-            const origin_x = (@as(f32, @floatFromInt(cell.ix)) + 0.5) * 32.0;
-            const origin_z = (@as(f32, @floatFromInt(cell.iz)) + 0.5) * 32.0;
             for (cell.trees[0..cell.count]) |ti| {
-                try appendTransformed(&merged, &src, alloc, trees[ti], origin_x, origin_z);
+                try appendTransformed(&merged, src, alloc, trees[ti]);
             }
             cells_used += 1;
             merged_trees += cell.count;
         }
         if (merged.verts.items.len == 0) return;
+        {
+            var lo = [3]f32{ std.math.floatMax(f32), std.math.floatMax(f32), std.math.floatMax(f32) };
+            var hi = [3]f32{ -std.math.floatMax(f32), -std.math.floatMax(f32), -std.math.floatMax(f32) };
+            for (merged.verts.items) |v| for (0..3) |c| {
+                lo[c] = @min(lo[c], v.pos[c]);
+                hi[c] = @max(hi[c], v.pos[c]);
+            };
+            std.debug.print("aggregate bbox: x {d:.1}..{d:.1}, z {d:.1}..{d:.1} (patch centre {d:.1},{d:.1})\n", .{ lo[0], hi[0], lo[2], hi[2], self.aggregate_center_x, self.aggregate_center_z });
+        }
         var instance_vbo: u32 = 0;
         gl.GenBuffers(1, @ptrCast(&instance_vbo));
         // The instance record is the identity: everything is already in world space.
@@ -1152,8 +1321,9 @@ pub const PropRenderer = struct {
         self.aggregates[self.aggregate_count] = .{ .mesh = mesh, .instance_vbo = instance_vbo, .tree_count = merged_trees };
         self.aggregate_count += 1;
         self.aggregate_tree_count = merged_trees;
-        std.debug.print("aggregate: {d} cells merged into 1 draw, {d} trees, {d} verts, {d} indices\n", .{
+        std.debug.print("aggregate: {d} cells merged into 1 draw, {d} trees, {d} verts, {d} indices ({s} source)\n", .{
             cells_used, merged_trees, merged.verts.items.len, merged.idx.items.len,
+            if (use_import) "imported" else "procedural",
         });
         std.debug.print(
             "trees: {d} total, {d} merged into {d} aggregate instances (cutoff {d:.0} m)\n",
@@ -1336,6 +1506,18 @@ pub const PropRenderer = struct {
         const extent = @max(hi[0] - lo[0], hi[2] - lo[2]);
         const scale = if (extent > 1e-4) target_size / extent else 1.0;
 
+        // Palette calibration for the textured scatter rock: tint so the map's mean albedo lands
+        // on the procedural rock base, instead of the ADR 0051 hardcoded 0.42 grey.
+        var albedo_tint = [3]f32{ 0.42, 0.40, 0.37 };
+        if (glb_mesh.albedo) |img| {
+            if (encodedImageMeanLinear(img.bytes)) |mean| {
+                albedo_tint = palette.calibrateTexturedTint(glb_mesh.materialName(0), mean);
+                std.debug.print("rock palette: {s} mean linear {d:.3}/{d:.3}/{d:.3} -> tint {d:.3}/{d:.3}/{d:.3}\n", .{
+                    glb_mesh.materialName(0), mean[0], mean[1], mean[2], albedo_tint[0], albedo_tint[1], albedo_tint[2],
+                });
+            }
+        }
+
         var md = MeshData{};
         errdefer md.deinit(alloc);
         try md.verts.ensureTotalCapacity(alloc, glb_mesh.verts.items.len);
@@ -1343,7 +1525,7 @@ pub const PropRenderer = struct {
             md.verts.appendAssumeCapacity(.{
                 .pos = .{ v.pos[0] * scale, (v.pos[1] - lo[1]) * scale, v.pos[2] * scale },
                 .nrm = v.nrm,
-                .col = .{ 0.42, 0.40, 0.37 },
+                .col = albedo_tint,
                 .rigid = 0,
                 .pivot = 0,
                 .uv = v.uv,
@@ -1364,6 +1546,10 @@ pub const PropRenderer = struct {
         if (glb_mesh.normal) |img| {
             var sz: [2]u32 = .{ 0, 0 };
             self.rock_glb_normal = uploadEncodedTexture(img.bytes, gl.RGBA8, &sz) catch 0;
+        }
+        if (glb_mesh.arm) |img| {
+            var sz: [2]u32 = .{ 0, 0 };
+            self.rock_glb_arm = uploadEncodedTexture(img.bytes, gl.RGBA8, &sz) catch 0;
         }
         self.rock_glb_on = self.rock_glb_albedo != 0;
         return md.idx.items.len / 3;
@@ -1480,6 +1666,17 @@ pub const PropRenderer = struct {
                 gl.BindTexture(gl.TEXTURE_2D, self.rock_glb_normal);
                 self.shader.setFloat("u_normal_on", 1.0);
             }
+            if (self.rock_glb_arm != 0 and self.rock_use_arm) {
+                self.shader.setInt("u_arm_tex", 8);
+                gl.ActiveTexture(gl.TEXTURE8);
+                gl.BindTexture(gl.TEXTURE_2D, self.rock_glb_arm);
+                self.shader.setFloat("u_arm_on", 1.0);
+            } else {
+                self.shader.setFloat("u_arm_on", 0.0);
+            }
+            self.shader.setFloat("u_arm_rough_scale", self.arm_rough_scale);
+            self.shader.setFloat("u_arm_rough_bias", self.arm_rough_bias);
+            self.shader.setFloat("u_spec_strength", self.spec_strength);
             self.shader.setFloat("u_rock_tex_enabled", 0.0);
             self.shader.setFloat("u_rock_nrm_on", 0.0);
         } else if (use_rock_texture) {
@@ -1553,6 +1750,10 @@ pub const PropRenderer = struct {
         // Imported albedo/normal sampling is opt-in per draw; every other draw starts clean.
         self.shader.setFloat("u_albedo_on", 0.0);
         self.shader.setFloat("u_normal_on", 0.0);
+        self.shader.setFloat("u_arm_on", 0.0);
+        self.shader.setFloat("u_arm_rough_scale", self.arm_rough_scale);
+        self.shader.setFloat("u_arm_rough_bias", self.arm_rough_bias);
+        self.shader.setFloat("u_spec_strength", self.spec_strength);
         self.shader.setFloat("u_rock_nrm_on", 0.0);
     }
 
@@ -1578,6 +1779,34 @@ pub const PropRenderer = struct {
         const len = @sqrt(tx * tx + y * y + tz * tz);
         return Vec3.init(tx / len, y / len, tz / len);
     }
+fn srgbChannelToLinear(c: u8) f32 {
+    const v = @as(f32, @floatFromInt(c)) / 255.0;
+    return if (v <= 0.04045) v / 12.92 else std.math.pow(f32, (v + 0.055) / 1.055, 2.4);
+}
+
+/// Mean linear RGB of an encoded albedo image. Used to choose the constant tint that maps a
+/// photographic material's average albedo onto this engine's procedural palette (task 15.3).
+fn encodedImageMeanLinear(bytes: []const u8) ?[3]f32 {
+    var w: c_int = 0;
+    var h: c_int = 0;
+    var channels: c_int = 0;
+    const pixels = stb.stbi_load_from_memory(bytes.ptr, @intCast(bytes.len), &w, &h, &channels, 4) orelse
+        return null;
+    defer stb.stbi_image_free(pixels);
+    const count: usize = @intCast(w * h);
+    if (count == 0) return null;
+    var sums = [3]f64{ 0, 0, 0 };
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        const base = i * 4;
+        sums[0] += srgbChannelToLinear(pixels[base + 0]);
+        sums[1] += srgbChannelToLinear(pixels[base + 1]);
+        sums[2] += srgbChannelToLinear(pixels[base + 2]);
+    }
+    const inv: f64 = 1.0 / @as(f64, @floatFromInt(count));
+    return .{ @floatCast(sums[0] * inv), @floatCast(sums[1] * inv), @floatCast(sums[2] * inv) };
+}
+
 /// Decodes one encoded image (JPEG/PNG) with stb and uploads it with mipmaps. `internal` is
 /// SRGB8_ALPHA8 for colour data and RGBA8 for anything that is not a colour (normal maps).
 fn uploadEncodedTexture(bytes: []const u8, comptime internal: gl.int, size_out: *[2]u32) !u32 {
@@ -1645,6 +1874,38 @@ fn destroyMesh(m: *Mesh) void {
         gl.DeleteBuffers(1, @ptrCast(&m.vbo));
         gl.DeleteBuffers(1, @ptrCast(&m.ebo));
     }
+}
+
+test "procedural tree triangle counts match the LOD budget table" {
+    const alloc = std.testing.allocator;
+    const lods = [_]struct { trunk_sides: usize, cone_sides: usize, cones: usize }{
+        .{ .trunk_sides = 12, .cone_sides = 12, .cones = 5 },
+        .{ .trunk_sides = 8, .cone_sides = 12, .cones = 5 },
+        .{ .trunk_sides = 5, .cone_sides = 12, .cones = 5 },
+    };
+    for (0..3) |i| {
+        var md = try buildTree(alloc, lods[i].trunk_sides, lods[i].cone_sides, lods[i].cones);
+        defer md.deinit(alloc);
+        try std.testing.expectEqual(TREE_PROC_TRIS[i], md.idx.items.len / 3);
+    }
+    var agg = try buildTree(alloc, 12, 12, 5);
+    defer agg.deinit(alloc);
+    try std.testing.expectEqual(TREE_AGGREGATE_TRIS, agg.idx.items.len / 3);
+}
+
+test "imported foliage bends from the canopy base and the trunk stays rigid" {
+    const base = windForVertex(true, 0.4, 0.4, 5.0, 0.4);
+    const top = windForVertex(true, 5.0, 0.4, 5.0, 0.4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.30), base.rigid, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.94), top.rigid, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.4), top.pivot, 1e-6);
+    try std.testing.expect(top.rigid > base.rigid);
+    const trunk = windForVertex(false, 1.0, 0.4, 5.0, 0.4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), trunk.rigid, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), trunk.pivot, 1e-6);
+    // A zero-height band must not divide by zero.
+    const flat = windForVertex(true, 1.0, 1.0, 1.0, 1.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.30), flat.rigid, 1e-6);
 }
 
 test "tree LOD transition error stays under one pixel at the switch distance" {

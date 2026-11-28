@@ -1,10 +1,12 @@
 # Free mesh sources for rocks, bushes and foliage
 
-- Status: surveyed 2026-11-28 (task 13.0). Every URL below was opened on that date; licence text was
-  read on the page (or in the shipped `License.txt`), not taken from a marketplace badge.
-- Budgets this is measured against (ADR 0034 / 0024): **tree LOD0/LOD1/LOD2 = 84 / 40 / 20 triangles,
-  rock = 48 triangles**, one shared VBO/EBO per part, one instanced draw per LOD. Anything accepted
-  has to fit that or be decimated deliberately.
+- Status: surveyed 2026-11-28 (task 13.0); extended 2026-11-28 for ADR 0053 / task #111. Every URL
+  below was opened on that date; licence text was read on the page (or in the shipped `License.txt`),
+  not taken from a marketplace badge.
+- Budgets this is measured against (ADR 0034 / 0024 / 0046): **tree LOD0/LOD1/LOD2 = 84 / 76 / 70
+  triangles, rock = 48 triangles**, one shared VBO/EBO per part, one instanced draw per LOD. The
+  older 84 / 40 / 20 figure is superseded: ADR 0046 showed the tree LODs differ only in trunk
+  tessellation. Anything accepted has to fit that or be decimated deliberately.
 
 ## Sources
 
@@ -74,9 +76,10 @@ count / 3); Poly Haven triangles are the `polycount` field from its model API
    ground cards 2 tris. Import `tree_fat`, `tree_pineSmallC`, `tree_simple` as the three tree
    silhouettes, `rock_small{A,B,C}` + `rock_smallFlatA` + `cliff_rock` as the rock set,
    `plant_bush{Small,,Large}` for shrubs and `ground_grass` + `grass_leafs` for ground cover.
-2. **Tree LOD1/LOD2 still need work**: the source LOD0 meshes are single-resolution, so LOD1 (40 tris)
-   and LOD2 (20 tris) have to be decimated or hand-built from them. Nothing in either CC0 source ships
-   a matching LOD chain.
+2. **Tree LOD1/LOD2 are not a decimation problem any more**: the procedural tiers are 76 and 70
+   triangles and differ only in trunk tessellation (ADR 0046), so a Kenney tree at 50-114 tris is an
+   LOD0 experiment, not a source for a matching LOD chain. For a **hero tree**, see ADR 0053:
+   Modular Tree regenerates the same tree at a lower mesher resolution instead of decimating it.
 3. **Poly Haven is not an import source for this renderer** — a single fir tree is 7.85 M triangles
    against an 84-tri budget. Its value here is (a) hero/reference geometry and (b) the **alpha and
    mask maps** on `fir_tree_01`, `shrub_03` and `fern_02`, which are exactly the input the software
@@ -85,9 +88,18 @@ count / 3); Poly Haven triangles are the `polycount` field from its model API
    pack page contradicts the current QAL licence, and QAL forbids redistributing the assets. Worth a
    licence question before use; do not commit its meshes to the repo either way.
 
-## Blocker for actually using any of this
+## Loader status
 
-The renderer has **no mesh file loader** — props are built procedurally in `prop_renderer.zig`, and
-nothing in `src/` parses glTF or OBJ. Importing a Kenney GLB therefore needs a small loader (GLB
-chunk parse, accessor → interleaved `Vertex`, index remap) before any of the above can be drawn. That
-is a separate task; this document only establishes what is worth loading.
+The renderer now **has** a mesh loader: `src/gfx/glb.zig` (ADR 0047) parses GLB chunks, POSITION /
+NORMAL / TEXCOORD_0, indices and per-primitive material names, and `PropRenderer` can upload a tree
+or rock mesh from it. The remaining gaps are per-tree material textures and a hero-tree selection
+gate; ADR 0053 records both.
+
+## Procedural tree generators
+
+`docs/adr/0053-procedural-tree-generators.md` surveys the open-source field and measures the
+candidates. Short version: **Modular Tree 5.6.0** (Blender, GPL-3.0 addon / MIT core) is the
+strongest surveyed candidate for a 20k-100k-triangle AAA hero tree, and its LOD chain should be
+produced by regenerating at lower mesher resolution, not by decimating. Kenney's 50-62-tri trees
+remain the far/proxy set. SpeedTree, The Grove, PlantFactory and Houdini are proprietary and are not
+options.

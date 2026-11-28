@@ -465,14 +465,18 @@ pub fn main(init: std.process.Init) !void {
     if (init.environ_map.get("VOXEL_TREE_AGG")) |raw| {
         if (raw.len > 0 and raw[0] == '0') props.aggregate_distance = 1.0e9;
     }
+    // Diagnostic: move the near/aggregate boundary to test the swap at a fixed pose. Default 55.
+    if (init.environ_map.get("VOXEL_TREE_AGG_DIST")) |raw| {
+        props.aggregate_distance = std.fmt.parseFloat(f32, std.mem.trim(u8, raw, " \t")) catch props.aggregate_distance;
+    }
     // ADR 0047 / task 13.1: draw trees from an imported GLB instead of the procedural mesh.
     if (init.environ_map.get("VOXEL_TREE_GLB")) |path| {
         if (path.len > 0) {
-            const tris = props.replaceTreeMeshFromGlb(alloc, io, path, 6.5, 2.2, .{ 1.7, 1.0, 0.30 }) catch |err| blk: {
+            const tris = props.replaceTreeMeshFromGlb(alloc, io, path, 6.5, 2.2) catch |err| blk: {
                 std.debug.print("tree glb: failed to load {s} ({s}); procedural mesh kept\n", .{ path, @errorName(err) });
                 break :blk 0;
             };
-            if (tris > 0) std.debug.print("tree glb: {s} as LOD0, {d} triangles, scaled to 6.5 m\n", .{ path, tris });
+            if (tris > 0) std.debug.print("tree glb: {s}: {d} triangles, scaled to 6.5 m\n", .{ path, tris });
         }
     }
     // Hero prop: draw the nearest scatter rocks from an imported GLB with its albedo + normal map.
@@ -498,6 +502,20 @@ pub fn main(init: std.process.Init) !void {
     }
     if (init.environ_map.get("VOXEL_HERO_NORMAL")) |raw| {
         if (raw.len > 0 and raw[0] == '0') props.hero_use_normal = false;
+    }
+    // ARM specular A/B and calibration: VOXEL_HERO_ARM=0 removes the term, the other two tune
+    // the GGX lobe without a rebuild.
+    if (init.environ_map.get("VOXEL_HERO_ARM")) |raw| {
+        if (raw.len > 0 and raw[0] == '0') props.hero_use_arm = false;
+    }
+    if (init.environ_map.get("VOXEL_SPEC_STRENGTH")) |raw| {
+        props.spec_strength = std.fmt.parseFloat(f32, std.mem.trim(u8, raw, " \t")) catch props.spec_strength;
+    }
+    if (init.environ_map.get("VOXEL_ARM_ROUGH")) |raw| {
+        props.arm_rough_scale = std.fmt.parseFloat(f32, std.mem.trim(u8, raw, " \t")) catch props.arm_rough_scale;
+    }
+    if (init.environ_map.get("VOXEL_ARM_BIAS")) |raw| {
+        props.arm_rough_bias = std.fmt.parseFloat(f32, std.mem.trim(u8, raw, " \t")) catch props.arm_rough_bias;
     }
     if (init.environ_map.get("VOXEL_TREE_FORCE_LOD")) |raw| {
         if (raw.len > 0) {
@@ -586,8 +604,11 @@ pub fn main(init: std.process.Init) !void {
     if (init.environ_map.get("VOXEL_STAMP")) |raw| {
         if (raw.len > 0 and raw[0] == '1') renderer.stamp_on = true;
     }
-    props.animation_cutoff = animation_cutoff;
-    props.animation_fade = animation_fade;
+    // Trees only exist per-tree inside the aggregate cutoff; past it the merged mesh is static.
+    // Fade the per-tree sway to zero at that boundary (rather than the grass/global 94 m cutoff)
+    // so the switch to the static aggregate cannot snap. The imported chain uses the same rule.
+    props.animation_cutoff = @min(animation_cutoff, props.aggregate_distance);
+    props.animation_fade = @min(animation_fade, 12.0);
     {
         const eye = player.eyePosition();
         const c2 = animation_cutoff * animation_cutoff;
