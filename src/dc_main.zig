@@ -688,6 +688,7 @@ pub fn main(init: std.process.Init) !void {
     var swap_gpu_pending = false;
     // VOXEL_GPU_SYNC=1: drain the GPU at frame end so the CPU frame time includes the queue.
     const gpu_sync = if (init.environ_map.get("VOXEL_GPU_SYNC")) |raw| raw.len > 0 and raw[0] == '1' else false;
+    const pre_swap_finish = if (init.environ_map.get("VOXEL_PRE_SWAP_FINISH")) |raw| raw.len > 0 and raw[0] == '1' else false;
     if (init.environ_map.get("VOXEL_CLOUD_STEPS")) |raw| {
         sky.cloud_steps = std.fmt.parseInt(i32, std.mem.trim(u8, raw, " \t"), 10) catch 22;
     }
@@ -972,6 +973,16 @@ pub fn main(init: std.process.Init) !void {
                 }
                 const t_ao = nowNsIo(io);
                 q_ao.end();
+                // DIAGNOSTIC (VOXEL_PRE_SWAP_FINISH=1): drain the queue before the water upload. If the
+                // upload then costs ~0, the "water stall" is queue depth from the previous frame, not
+                // the buffer write (ADR 0057 follow-up).
+                if (pre_swap_finish) {
+                    const f0 = nowNsIo(io);
+                    gl.Finish();
+                    std.debug.print("pre-swap finish: {d:.2} ms of queue drained before the water upload\n", .{
+                        @as(f64, @floatFromInt(nowNsIo(io) - f0)) / 1e6,
+                    });
+                }
                 q_water_swap.begin();
                 water.uploadPatch();
                 q_water_swap.end();
