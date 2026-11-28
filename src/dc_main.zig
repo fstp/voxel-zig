@@ -477,6 +477,16 @@ pub fn main(init: std.process.Init) !void {
     }
     // Hero prop: draw the nearest scatter rocks from an imported GLB with its albedo + normal map.
     // Off by default; the procedural rock layer is untouched when the flag is absent.
+    // ADR 0051: an imported, UV-mapped rock replaces the procedural scatter rock.
+    if (init.environ_map.get("VOXEL_ROCK_GLB")) |path| {
+        if (path.len > 0) {
+            const tris = props.replaceRockMeshFromGlb(alloc, io, path, 1.2, 2.2) catch |err| blk: {
+                std.debug.print("rock glb: failed to load {s} ({s}); procedural rock kept\n", .{ path, @errorName(err) });
+                break :blk 0;
+            };
+            if (tris > 0) std.debug.print("rock glb: {s} as the rock mesh, {d} triangles, scaled to 1.2 m\n", .{ path, tris });
+        }
+    }
     if (init.environ_map.get("VOXEL_HERO_GLB")) |path| {
         if (path.len > 0) {
             const tris = props.loadHeroGlb(alloc, io, path, 1.2) catch |err| blk: {

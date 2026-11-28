@@ -630,6 +630,11 @@ pub const PropRenderer = struct {
     rock_nrm_tex: u32 = 0,
     rock_nrm_on: bool = true,
     rock_nrm_strength: f32 = 1.45,
+    /// VOXEL_ROCK_GLB: an imported, UV-mapped rock replaces the procedural rock mesh and switches the
+    /// rock draw to the textured path (albedo unit 3, normal unit 4) instead of triplanar projection.
+    rock_glb_on: bool = false,
+    rock_glb_albedo: u32 = 0,
+    rock_glb_normal: u32 = 0,
     nrm_diag_done: bool = false,
     /// Imported hero prop (VOXEL_HERO_GLB): albedo on texture unit 3, tangent normal on unit 4.
     hero_mesh: Mesh = .{},
@@ -1297,6 +1302,67 @@ pub const PropRenderer = struct {
         }
     }
 
+
+    /// Loads a GLB rock and swaps it in for the scatter rock mesh (ADR 0051). Unlike the tree variant
+    /// this keeps the file's textures: the rock draw samples them by UV, so the decimated mesh carries
+    /// the original diffuse and normal maps instead of the tiling triplanar projection.
+    pub fn replaceRockMeshFromGlb(
+        self: *PropRenderer,
+        alloc: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+        target_size: f32,
+        lin: f32,
+    ) !usize {
+        var glb_mesh = try glb.loadFile(alloc, io, path, lin);
+        defer glb_mesh.deinit(alloc);
+        if (glb_mesh.verts.items.len == 0) return error.EmptyGlb;
+
+        // Uniform scale on the largest horizontal extent, so a rock lands at the scatter's size.
+        var lo = [3]f32{ std.math.floatMax(f32), std.math.floatMax(f32), std.math.floatMax(f32) };
+        var hi = [3]f32{ -std.math.floatMax(f32), -std.math.floatMax(f32), -std.math.floatMax(f32) };
+        for (glb_mesh.verts.items) |v| {
+            for (0..3) |c| {
+                lo[c] = @min(lo[c], v.pos[c]);
+                hi[c] = @max(hi[c], v.pos[c]);
+            }
+        }
+        const extent = @max(hi[0] - lo[0], hi[2] - lo[2]);
+        const scale = if (extent > 1e-4) target_size / extent else 1.0;
+
+        var md = MeshData{};
+        errdefer md.deinit(alloc);
+        try md.verts.ensureTotalCapacity(alloc, glb_mesh.verts.items.len);
+        for (glb_mesh.verts.items) |v| {
+            md.verts.appendAssumeCapacity(.{
+                .pos = .{ v.pos[0] * scale, (v.pos[1] - lo[1]) * scale, v.pos[2] * scale },
+                .nrm = v.nrm,
+                .col = .{ 0.42, 0.40, 0.37 },
+                .rigid = 0,
+                .pivot = 0,
+                .uv = v.uv,
+            });
+        }
+        try md.idx.appendSlice(alloc, glb_mesh.idx.items);
+
+        const slot = &self.assets.meshes[@intFromEnum(AssetId.rock)];
+        if (slot.vao != 0) gl.DeleteVertexArrays(1, @ptrCast(&slot.vao));
+        if (slot.vbo != 0) gl.DeleteBuffers(1, @ptrCast(&slot.vbo));
+        if (slot.ebo != 0) gl.DeleteBuffers(1, @ptrCast(&slot.ebo));
+        slot.* = try uploadMesh(alloc, &md, self.rock_instances);
+
+        if (glb_mesh.albedo) |img| {
+            var sz: [2]u32 = .{ 0, 0 };
+            self.rock_glb_albedo = uploadEncodedTexture(img.bytes, gl.SRGB8_ALPHA8, &sz) catch 0;
+        }
+        if (glb_mesh.normal) |img| {
+            var sz: [2]u32 = .{ 0, 0 };
+            self.rock_glb_normal = uploadEncodedTexture(img.bytes, gl.RGBA8, &sz) catch 0;
+        }
+        self.rock_glb_on = self.rock_glb_albedo != 0;
+        return md.idx.items.len / 3;
+    }
+
     pub fn drawRocks(
         self: *PropRenderer,
         view_projection: Mat4,
@@ -1395,7 +1461,22 @@ pub const PropRenderer = struct {
     ) void {
         if (count == 0) return;
         self.begin(view_projection, eye, sun_dir, sun_colour, ambient_sky, ambient_ground, fog_colour, fog_sun, fog_density, fog_height, fog_base, time, shadow);
-        if (use_rock_texture) {
+        if (self.rock_glb_on) {
+            // Imported rock: sample its own diffuse + normal by UV (the shader already supports this
+            // for any mesh with UVs), and leave the triplanar projection off.
+            self.shader.setInt("u_albedo_tex", 3);
+            gl.ActiveTexture(gl.TEXTURE3);
+            gl.BindTexture(gl.TEXTURE_2D, self.rock_glb_albedo);
+            self.shader.setFloat("u_albedo_on", 1.0);
+            if (self.rock_glb_normal != 0) {
+                self.shader.setInt("u_normal_tex", 4);
+                gl.ActiveTexture(gl.TEXTURE4);
+                gl.BindTexture(gl.TEXTURE_2D, self.rock_glb_normal);
+                self.shader.setFloat("u_normal_on", 1.0);
+            }
+            self.shader.setFloat("u_rock_tex_enabled", 0.0);
+            self.shader.setFloat("u_rock_nrm_on", 0.0);
+        } else if (use_rock_texture) {
             const names: [3][:0]const u8 = .{ "u_rock_tex0", "u_rock_tex1", "u_rock_tex2" };
             for (names, 0..) |name, i| {
                 self.shader.setInt(name, 4 + @as(c_int, @intCast(i)));
