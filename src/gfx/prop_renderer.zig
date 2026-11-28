@@ -554,8 +554,7 @@ const fragment_src: [:0]const u8 =
     \\    // is ragged rather than a clean band.
     \\    float moss_mask = 0.0;
     \\    vec3 moss_w = vec3(0.0);
-    \\    float stone = max(u_rock_tex_enabled, u_rock_nrm_on);
-    \\    if (u_moss_on > 0.5 && stone > 0.5) {
+    \\    if (u_moss_on > 0.5) {
     \\        float age = hash21(floor(v_world.xz * 0.35));
     \\        float patch = hash21(floor(v_world.xz * 1.7) + 19.0);
     \\        float up = clamp(n.y * 1.25 - 0.25, 0.0, 1.0);
@@ -578,7 +577,7 @@ const fragment_src: [:0]const u8 =
     \\    // The GLB albedo is sRGB data in an SRGB8_ALPHA8 texture, so the sampler returns linear
     \\    // values and multiplying the (white) vertex colour keeps the linear pipeline intact.
     \\    if (u_albedo_on > 0.5) albedo = v_col * texture(u_albedo_tex, v_uv).rgb;
-    \\    if (u_moss_on > 0.5 && stone > 0.5 && moss_mask > 0.002) {
+    \\    if (u_moss_on > 0.5 && moss_mask > 0.002) {
     \\        vec3 mp = v_world * 0.45;
     \\        float sel = hash21(floor(v_world.xz * 0.35) + 47.0);
     \\        vec3 m0 = mossTri(u_moss_a0, mp, moss_w);
@@ -836,7 +835,6 @@ pub const PropRenderer = struct {
             self.shader.setInt("u_moss_a2", 11);
             self.shader.setInt("u_moss_ao", 12);
             self.shader.setInt("u_moss_n", 13);
-            self.shader.setFloat("u_moss_on", 1.0);
         }
         std.debug.print("moss: {d}/3 albedo sets loaded, normal {s}, ao {s}, {d}x{d}\n", .{
             moss_loaded,
@@ -1754,6 +1752,7 @@ pub const PropRenderer = struct {
             gl.ActiveTexture(gl.TEXTURE3);
             gl.BindTexture(gl.TEXTURE_2D, self.rock_glb_albedo);
             self.shader.setFloat("u_albedo_on", 1.0);
+            self.shader.setFloat("u_moss_on", 1.0); // imported rock draw: this IS stone
             if (self.rock_glb_normal != 0) {
                 self.shader.setInt("u_normal_tex", 4);
                 gl.ActiveTexture(gl.TEXTURE4);
@@ -1773,6 +1772,7 @@ pub const PropRenderer = struct {
             self.shader.setFloat("u_spec_strength", self.spec_strength);
             self.shader.setFloat("u_rock_tex_enabled", 0.0);
             self.shader.setFloat("u_rock_nrm_on", 0.0);
+            self.shader.setFloat("u_moss_on", 0.0);
         } else if (use_rock_texture) {
             const names: [3][:0]const u8 = .{ "u_rock_tex0", "u_rock_tex1", "u_rock_tex2" };
             for (names, 0..) |name, i| {
@@ -1781,6 +1781,7 @@ pub const PropRenderer = struct {
                 gl.BindTexture(gl.TEXTURE_2D, self.rock_tex[i]);
             }
             self.shader.setFloat("u_rock_tex_enabled", 1.0);
+            self.shader.setFloat("u_moss_on", 1.0); // procedural rock draw
             // Detail normals only where the rock albedo is on: the same triplanar projection, so
             // the bump follows the same surface features the colour does (ADR 0050).
             if (!self.nrm_diag_done) {
@@ -1814,6 +1815,7 @@ pub const PropRenderer = struct {
         } else {
             self.shader.setFloat("u_rock_tex_enabled", 0.0);
             self.shader.setFloat("u_rock_nrm_on", 0.0);
+            self.shader.setFloat("u_moss_on", 0.0);
         }
         gl.BindVertexArray(mesh.vao);
         gl.BindBuffer(gl.ARRAY_BUFFER, instance_vbo);
