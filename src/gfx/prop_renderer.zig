@@ -554,7 +554,8 @@ const fragment_src: [:0]const u8 =
     \\    // is ragged rather than a clean band.
     \\    float moss_mask = 0.0;
     \\    vec3 moss_w = vec3(0.0);
-    \\    if (u_moss_on > 0.5) {
+    \\    float stone = max(u_rock_tex_enabled, u_rock_nrm_on);
+    \\    if (u_moss_on > 0.5 && stone > 0.5) {
     \\        float age = hash21(floor(v_world.xz * 0.35));
     \\        float patch = hash21(floor(v_world.xz * 1.7) + 19.0);
     \\        float up = clamp(n.y * 1.25 - 0.25, 0.0, 1.0);
@@ -577,7 +578,7 @@ const fragment_src: [:0]const u8 =
     \\    // The GLB albedo is sRGB data in an SRGB8_ALPHA8 texture, so the sampler returns linear
     \\    // values and multiplying the (white) vertex colour keeps the linear pipeline intact.
     \\    if (u_albedo_on > 0.5) albedo = v_col * texture(u_albedo_tex, v_uv).rgb;
-    \\    if (u_moss_on > 0.5 && moss_mask > 0.002) {
+    \\    if (u_moss_on > 0.5 && stone > 0.5 && moss_mask > 0.002) {
     \\        vec3 mp = v_world * 0.45;
     \\        float sel = hash21(floor(v_world.xz * 0.35) + 47.0);
     \\        vec3 m0 = mossTri(u_moss_a0, mp, moss_w);
@@ -817,8 +818,26 @@ pub const PropRenderer = struct {
             self.moss_albedo[i] = uploadFileTexture(gl.SRGB8_ALPHA8, moss_paths[i], &self.moss_sizes[i]) catch 0;
             self.moss_ao[i] = uploadFileTexture(gl.RGBA8, moss_ao_paths[i], &self.moss_ao_sizes[i]) catch 0;
             if (self.moss_albedo[i] != 0) moss_loaded += 1;
+            // Bind here, not in the draw path: a forced-mask test showed the blend was inert because
+            // the samplers fell back to unit 0 (the rock albedo), i.e. the draw-path binding never
+            // ran for this mesh. Units 9-13 are unused by the rock/GLB/arm/LOD set (0-8).
+            gl.ActiveTexture(gl.TEXTURE0 + @as(u32, @intCast(9 + i)));
+            gl.BindTexture(gl.TEXTURE_2D, self.moss_albedo[i]);
         }
         self.moss_nrm = uploadFileTexture(gl.RGBA8, "assets/moss/moss1_n.png", &self.moss_nrm_size) catch 0;
+        gl.ActiveTexture(gl.TEXTURE0 + 12);
+        gl.BindTexture(gl.TEXTURE_2D, self.moss_ao[1]);
+        gl.ActiveTexture(gl.TEXTURE0 + 13);
+        gl.BindTexture(gl.TEXTURE_2D, self.moss_nrm);
+        gl.ActiveTexture(gl.TEXTURE0);
+        if (moss_loaded > 0) {
+            self.shader.setInt("u_moss_a0", 9);
+            self.shader.setInt("u_moss_a1", 10);
+            self.shader.setInt("u_moss_a2", 11);
+            self.shader.setInt("u_moss_ao", 12);
+            self.shader.setInt("u_moss_n", 13);
+            self.shader.setFloat("u_moss_on", 1.0);
+        }
         std.debug.print("moss: {d}/3 albedo sets loaded, normal {s}, ao {s}, {d}x{d}\n", .{
             moss_loaded,
             if (self.moss_nrm != 0) "yes" else "no",
