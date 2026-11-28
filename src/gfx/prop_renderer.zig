@@ -480,6 +480,9 @@ const fragment_src: [:0]const u8 =
     \\void main() {
     \\    vec3 n = normalize(v_nrm);
     \\    if (!gl_FrontFacing) n = -n;
+    \\    // Detail normals must be applied BEFORE ndl/amb/shadow are derived from n; putting this
+    \\    // after the albedo mix perturbed a value nothing read any more (ADR 0050).
+    \\    if (u_rock_nrm_on > 0.5) n = triplanarNormal(v_world, n, 3.4, u_rock_nrm_strength);
     \\    if (u_normal_on > 0.5) n = normalMapped(n);
     \\    float ndl = max(dot(n, u_sun_dir), 0.0);
     \\    vec3 amb = mix(u_ambient_ground, u_ambient_sky, n.y * 0.5 + 0.5);
@@ -491,7 +494,6 @@ const fragment_src: [:0]const u8 =
     \\    }
     \\    // Detail normals: rocks get the tiling map triplanar; trees keep smooth canopies for now
     \\    // (bark and leaves want different scales, see 15.0's follow-up).
-    \\    if (u_rock_nrm_on > 0.5) n = triplanarNormal(v_world, n, 2.2, u_rock_nrm_strength);
     \\    // The GLB albedo is sRGB data in an SRGB8_ALPHA8 texture, so the sampler returns linear
     \\    // values and multiplying the (white) vertex colour keeps the linear pipeline intact.
     \\    if (u_albedo_on > 0.5) albedo = v_col * texture(u_albedo_tex, v_uv).rgb;
@@ -627,7 +629,8 @@ pub const PropRenderer = struct {
     /// unit 7 for every rock. ADR 0050.
     rock_nrm_tex: u32 = 0,
     rock_nrm_on: bool = true,
-    rock_nrm_strength: f32 = 0.85,
+    rock_nrm_strength: f32 = 1.45,
+    nrm_diag_done: bool = false,
     /// Imported hero prop (VOXEL_HERO_GLB): albedo on texture unit 3, tangent normal on unit 4.
     hero_mesh: Mesh = .{},
     hero_instances: u32 = 0,
@@ -1402,6 +1405,10 @@ pub const PropRenderer = struct {
             self.shader.setFloat("u_rock_tex_enabled", 1.0);
             // Detail normals only where the rock albedo is on: the same triplanar projection, so
             // the bump follows the same surface features the colour does (ADR 0050).
+            if (!self.nrm_diag_done) {
+                self.nrm_diag_done = true;
+                std.debug.print("rock nrm diag: on={} tex={d} rocks_textured={}\n", .{ self.rock_nrm_on, self.rock_nrm_tex, use_rock_texture });
+            }
             if (self.rock_nrm_on and self.rock_nrm_tex != 0) {
                 self.shader.setInt("u_rock_nrm", 7);
                 gl.ActiveTexture(gl.TEXTURE7);
