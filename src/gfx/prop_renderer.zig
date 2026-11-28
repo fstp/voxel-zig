@@ -399,6 +399,19 @@ const fragment_src: [:0]const u8 =
     \\uniform sampler2D u_arm_tex;
     \\uniform float u_albedo_on;
     \\uniform float u_normal_on;
+    \\uniform sampler2D u_moss_a0;
+    \\uniform sampler2D u_moss_a1;
+    \\uniform sampler2D u_moss_a2;
+    \\uniform sampler2D u_moss_ao;
+    \\uniform sampler2D u_moss_n;
+    \\uniform float u_moss_on;
+    \\// Moss layer (ADR 0058). Triplanar because rock UVs are either absent (procedural) or a
+    \\// Atlas wrap from the GLB; world-space projection keeps the moss from stretching or swimming
+    \\// as the player moves.
+    \\vec3 mossTri(sampler2D t, vec3 p, vec3 w) {
+    \\    return texture(t, p.zy).rgb * w.x + texture(t, p.xz).rgb * w.y + texture(t, p.xy).rgb * w.z;
+    \\}
+    \\float hash21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
     \\uniform float u_arm_on;
     \\uniform float u_arm_rough_scale;
     \\uniform float u_arm_rough_bias;
@@ -535,6 +548,22 @@ const fragment_src: [:0]const u8 =
     \\    // after the albedo mix perturbed a value nothing read any more (ADR 0050).
     \\    if (u_rock_nrm_on > 0.5) n = triplanarNormal(v_world, n, 3.4, u_rock_nrm_strength);
     \\    if (u_normal_on > 0.5) n = normalMapped(n);
+    \\    // Moss: an "age" drawn from the world position (not per-instance state, so it costs no vertex
+    \\    // attribute and never changes as the stream re-partitions) decides how overgrown a stone is.
+    \\    // It only grows on up-facing surfaces, and a second hash breaks it into patches so the edge
+    \\    // is ragged rather than a clean band.
+    \\    float moss_mask = 0.0;
+    \\    vec3 moss_w = vec3(0.0);
+    \\    if (u_moss_on > 0.5) {
+    \\        float age = hash21(floor(v_world.xz * 0.35));
+    \\        float patch = hash21(floor(v_world.xz * 1.7) + 19.0);
+    \\        float up = clamp(n.y * 1.25 - 0.25, 0.0, 1.0);
+    \\        moss_mask = clamp((0.25 + 0.75 * age) * up * smoothstep(0.20, 0.70, patch * 0.55 + 0.35), 0.0, 1.0);
+    \\        moss_w = abs(n);
+    \\        moss_w /= (moss_w.x + moss_w.y + moss_w.z + 1e-4);
+    \\        vec3 mn = normalize(texture(u_moss_n, v_world.xz * 0.45).xyz * 2.0 - 1.0);
+    \\        n = normalize(mix(n, normalize(n + vec3(mn.x, 0.0, mn.y) * 0.45), moss_mask * 0.7));
+    \\    }
     \\    float ndl = max(dot(n, u_sun_dir), 0.0);
     \\    vec3 amb = mix(u_ambient_ground, u_ambient_sky, n.y * 0.5 + 0.5);
     \\    float shadow = sunShadow(v_world, n);
@@ -548,6 +577,19 @@ const fragment_src: [:0]const u8 =
     \\    // The GLB albedo is sRGB data in an SRGB8_ALPHA8 texture, so the sampler returns linear
     \\    // values and multiplying the (white) vertex colour keeps the linear pipeline intact.
     \\    if (u_albedo_on > 0.5) albedo = v_col * texture(u_albedo_tex, v_uv).rgb;
+    \\    if (u_moss_on > 0.5 && moss_mask > 0.002) {
+    \\        vec3 mp = v_world * 0.45;
+    \\        float sel = hash21(floor(v_world.xz * 0.35) + 47.0);
+    \\        vec3 m0 = mossTri(u_moss_a0, mp, moss_w);
+    \\        vec3 m1 = mossTri(u_moss_a1, mp, moss_w);
+    \\        vec3 m2 = mossTri(u_moss_a2, mp, moss_w);
+    \\        vec3 moss_alb = mix(mix(m0, m1, fract(sel * 3.7)), m2, fract(sel * 11.3));
+    \\        albedo = mix(albedo, moss_alb * 0.92, moss_mask * 0.92);
+    \\        // The AO map is the cheap self-shadowing: crevices between clumps darken the ambient
+    \\        // term where the moss sits, which reads as the fuzz occluding itself.
+    \\        float mao = texture(u_moss_ao, mp.xz).r;
+    \\        amb *= mix(1.0, mao, moss_mask * 0.75);
+    \\    }
     \\    vec3 spec = u_arm_on > 0.5 ? armSpecular(n, shadow) : vec3(0.0);
     \\    vec3 c = albedo * (amb * 2.0 + u_sun_colour * ndl * 0.85 * shadow) * 0.20 + spec;
     \\    c = clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);
@@ -1728,6 +1770,21 @@ pub const PropRenderer = struct {
             }
             if (self.rock_nrm_on and self.rock_nrm_tex != 0) {
                 self.shader.setInt("u_rock_nrm", 7);
+            if (self.moss_albedo[0] != 0) {
+                const moss_names = [_][:0]const u8{ "u_moss_a0", "u_moss_a1", "u_moss_a2" };
+                for (0..3) |mi| {
+                    gl.ActiveTexture(gl.TEXTURE0 + @as(u32, @intCast(9 + mi)));
+                    gl.BindTexture(gl.TEXTURE_2D, self.moss_albedo[mi]);
+                    self.shader.setInt(moss_names[mi], @intCast(9 + mi));
+                }
+                gl.ActiveTexture(gl.TEXTURE0 + 12);
+                gl.BindTexture(gl.TEXTURE_2D, self.moss_ao[1]);
+                self.shader.setInt("u_moss_ao", 12);
+                gl.ActiveTexture(gl.TEXTURE0 + 13);
+                gl.BindTexture(gl.TEXTURE_2D, self.moss_nrm);
+                self.shader.setInt("u_moss_n", 13);
+                self.shader.setFloat("u_moss_on", 1.0);
+            }
                 gl.ActiveTexture(gl.TEXTURE7);
                 gl.BindTexture(gl.TEXTURE_2D, self.rock_nrm_tex);
                 self.shader.setFloat("u_rock_nrm_on", 1.0);
