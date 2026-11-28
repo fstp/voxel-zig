@@ -761,8 +761,13 @@ pub fn buildProps(
                 if (h_grid < dcw.SEA_LEVEL - 0.2) continue;
                 const ny = grid.normalY(px, pz);
                 const steep = ny < 0.80;
-                if (!steep and rand01(ix, iz, 0x0CC3) > 0.18) continue;
-                if (rand01(ix, iz, 0x0CC4) > 0.35) continue;
+                // Natural scatter: uniform random sprinkles clump and leaves gaps, so stones are
+                // gated by a low-frequency cluster field instead - a sparse set of patch centres,
+                // each with its own radius, and nothing between them (the "density map" pattern from
+                // the scatter literature). Steep ground keeps more of them (scree).
+                if (!inRockCluster(px, pz, 0.55)) continue;
+                if (!steep and rand01(ix, iz, 0x0CC3) > 0.05) continue;
+                if (rand01(ix, iz, 0x0CC4) > 0.55) continue;
                 const tint = rand01(ix, iz, 0x0CC5);
                 const h = dcw.heightAt(px, pz);
                 try out.rocks.append(alloc, .{
@@ -794,7 +799,9 @@ pub fn buildProps(
                 const px = x + (rand01(ix, iz, 0x0DD1) - 0.5) * step * 0.85;
                 const pz = z + (rand01(ix, iz, 0x0DD2) - 0.5) * step * 0.85;
                 if (blocked(edits, px, pz)) continue;
-                if (rand01(ix, iz, 0x0DD3) > 0.48) continue;
+                // Same cluster gate as the boulders: pebbles belong in patches, not spread evenly.
+                if (!inRockCluster(px, pz, 0.0)) continue;
+                if (rand01(ix, iz, 0x0DD3) > 0.12) continue;
                 const h = dcw.heightAt(px, pz) + microdetail.height(px, pz);
                 if (h < dcw.SEA_LEVEL + 0.10) continue;
                 const ny = grid.normalY(px, pz);
@@ -1131,4 +1138,35 @@ test "a blocker rejects the clump it covers and leaves its neighbour" {
     std.debug.print("scatter blocker: {d} of {d} blades removed around ({d:.2},{d:.2}), neighbour ({d:.2},{d:.2}) kept\n", .{
         removed, base.items.len, t[0], t[1], n[0], n[1],
     });
+}
+
+/// True when (x, z) falls inside one of the world-anchored rock patches. See the comment at the
+/// boulder pass: this is the "density map" half of natural scatter, the Poisson-ish half being the
+/// jittered candidate grid plus the existing min-spacing rule.
+fn inRockCluster(x: f32, z: f32, bias: f32) bool {
+    const cs: f32 = 28.0;
+    const cix: i32 = @intFromFloat(@floor(x / cs));
+    const ciz: i32 = @intFromFloat(@floor(z / cs));
+    // Only the patch centre in the cell (and its immediate neighbours) can contain us.
+    var dz: i32 = -1;
+    while (dz <= 1) : (dz += 1) {
+        var dx: i32 = -1;
+        while (dx <= 1) : (dx += 1) {
+            const ax = cix + dx;
+            const az = ciz + dz;
+            const cx = (@as(f32, @floatFromInt(ax)) + 0.5 + (rand01(ax, az, 0x0E01) - 0.5) * 0.8) * cs;
+            const cz = (@as(f32, @floatFromInt(az)) + 0.5 + (rand01(ax, az, 0x0E02) - 0.5) * 0.8) * cs;
+            const r = 4.0 + 9.0 * rand01(ax, az, 0x0E03) + bias * 6.0;
+            // Soft edge: a hard disc reads as a stamped circle.
+            const ox = x - cx;
+            const oz = z - cz;
+            const d2 = ox * ox + oz * oz;
+            const rr = r * r;
+            if (d2 <= rr) {
+                const t = 1.0 - d2 / rr;
+                if (rand01(cix, ciz, 0x0E04) < 0.55 + 0.45 * t) return true;
+            }
+        }
+    }
+    return false;
 }
