@@ -781,6 +781,61 @@ pub fn buildProps(
     }
 
 
+    // Lone boulders. Rare and deliberately far apart: at most one per 52 m cell, and a cell is
+    // skipped entirely if any neighbour already carries one, so two of them are never closer than
+    // roughly 20 m. They are 2-3.5 m across, i.e. big enough to walk around, which is why the
+    // spacing matters - a pair of them reads as a wall, a single one reads as a landmark.
+    {
+        const step: f32 = 52.0;
+        const ix0: i32 = @intFromFloat(@floor(min_x / step));
+        const ix1: i32 = @intFromFloat(@floor((min_x + size - 0.001) / step));
+        const iz0: i32 = @intFromFloat(@floor(min_z / step));
+        const iz1: i32 = @intFromFloat(@floor((min_z + size - 0.001) / step));
+        var iz = iz0;
+        while (iz <= iz1) : (iz += 1) {
+            var ix = ix0;
+            while (ix <= ix1) : (ix += 1) {
+                const keep_p = 0.45;
+                if (rand01(ix, iz, 0x0F01) > keep_p) continue;
+                // Reject if a neighbouring cell keeps one too: this is what enforces the spacing.
+                var nz: i32 = -1;
+                var crowded = false;
+                while (nz <= 1) : (nz += 1) {
+                    var nx: i32 = -1;
+                    while (nx <= 1) : (nx += 1) {
+                        if (nx == 0 and nz == 0) continue;
+                        const ax = ix + nx;
+                        const az = iz + nz;
+                        if (rand01(ax, az, 0x0F01) <= keep_p) {
+                            // Tie-break on position so the choice is order-independent.
+                            const a = rand01(ax, az, 0x0F02);
+                            const b = rand01(ix, iz, 0x0F02);
+                            if (a < b or (a == b and (az < iz or (az == iz and ax < ix)))) crowded = true;
+                        }
+                    }
+                }
+                if (crowded) continue;
+                const x = (@as(f32, @floatFromInt(ix)) + 0.5) * step;
+                const z = (@as(f32, @floatFromInt(iz)) + 0.5) * step;
+                const px = x + (rand01(ix, iz, 0x0F03) - 0.5) * step * 0.45;
+                const pz = z + (rand01(ix, iz, 0x0F04) - 0.5) * step * 0.45;
+                if (blocked(edits, px, pz)) continue;
+                const h_grid = grid.at(px, pz);
+                if (h_grid < dcw.SEA_LEVEL + 0.4) continue;
+                const ny = grid.normalY(px, pz);
+                if (ny < 0.72) continue;
+                const tint = rand01(ix, iz, 0x0F05);
+                const h = dcw.heightAt(px, pz);
+                try out.rocks.append(alloc, .{
+                    .pos = .{ px, h - 0.35, pz },
+                    .yaw = rand01(ix, iz, 0x0F06) * std.math.tau,
+                    .scale = 2.0 + 1.5 * tint,
+                    .tint = tint,
+                });
+            }
+        }
+    }
+
     // Loose pebbles: a fine layer of small stones that catches the light between grass tufts.
     // This is deliberately separate from the boulder pass: the stones are 5-15 cm and do not
     // affect the grass scatter or the terrain collider.

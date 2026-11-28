@@ -498,7 +498,7 @@ pub fn main(init: std.process.Init) !void {
     if (hero_glb_path.len > 0) {
         const path = hero_glb_path;
         if (path.len > 0) {
-            const tris = props.loadHeroGlb(alloc, io, path, 1.2) catch |err| blk: {
+            const tris = props.loadHeroGlb(alloc, io, path, 0.6) catch |err| blk: {
                 std.debug.print("hero glb: failed to load {s} ({s}); procedural rocks kept\n", .{ path, @errorName(err) });
                 break :blk 0;
             };
