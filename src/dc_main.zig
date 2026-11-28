@@ -491,7 +491,12 @@ pub fn main(init: std.process.Init) !void {
             if (tris > 0) std.debug.print("rock glb: {s} as the rock mesh, {d} triangles, scaled to 1.2 m\n", .{ path, tris });
         }
     }
-    if (init.environ_map.get("VOXEL_HERO_GLB")) |path| {
+    // ADR 0052: the full-resolution imported rock is the default near-rock mesh. It used to need
+    // VOXEL_HERO_GLB to be set by hand, which is why "the new rocks" were often not there at all.
+    // Set VOXEL_HERO_GLB="" to force the procedural rocks.
+    const hero_glb_path: []const u8 = init.environ_map.get("VOXEL_HERO_GLB") orelse "assets/moon_rock_02.glb";
+    if (hero_glb_path.len > 0) {
+        const path = hero_glb_path;
         if (path.len > 0) {
             const tris = props.loadHeroGlb(alloc, io, path, 1.2) catch |err| blk: {
                 std.debug.print("hero glb: failed to load {s} ({s}); procedural rocks kept\n", .{ path, @errorName(err) });
@@ -579,7 +584,10 @@ pub fn main(init: std.process.Init) !void {
     // band makes the cutoff invisible rather than a snap.
     var animation_enabled = true;
     if (init.environ_map.get("VOXEL_ANIM")) |raw| {
-        if (raw.len > 0 and raw[0] == '0') animation_enabled = false;
+        if (raw.len > 0 and raw[0] == '0') {
+            animation_enabled = false;
+            std.debug.print("animation: DISABLED by VOXEL_ANIM=0 - the meadow and trees will be static\n", .{});
+        }
     }
     var freeze_player = false;
     if (init.environ_map.get("VOXEL_DC_FREEZE")) |raw| {
