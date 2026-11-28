@@ -626,15 +626,13 @@ pub fn main(init: std.process.Init) !void {
             const dz = t.pos[2] - eye.z;
             if (dx * dx + dz * dz <= c2) animated_trees += 1;
         }
-        var animated_blades: usize = 0;
-        for (scatter.blades.items) |b| {
-            const dx = b.pos[0] - eye.x;
-            const dz = b.pos[2] - eye.z;
-            if (dx * dx + dz * dz <= c2) animated_blades += 1;
-        }
+        // No blade count here. Blades stream through blade_stream (partitioned, ~2.9M instances),
+        // so scanning `scatter.blades` - the pre-streaming list - always found zero and printed
+        // "0 blades animated" while the meadow was visibly swaying. A false stat is worse than none:
+        // it sent a whole debugging session after a bug that did not exist.
         std.debug.print(
-            "animation: cutoff {d:.1} m, {d} trees, {d} blades animated, fade {d:.1} m, enabled={s}\n",
-            .{ animation_cutoff, animated_trees, animated_blades, animation_fade, if (animation_enabled) "true" else "false" },
+            "animation: cutoff {d:.1} m, {d} trees animated, blades animate inside the cutoff, fade {d:.1} m, enabled={s}\n",
+            .{ animation_cutoff, animated_trees, animation_fade, if (animation_enabled) "true" else "false" },
         );
     }
 
