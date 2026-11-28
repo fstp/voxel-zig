@@ -983,9 +983,8 @@ pub fn main(init: std.process.Init) !void {
                         @as(f64, @floatFromInt(nowNsIo(io) - f0)) / 1e6,
                     });
                 }
-                q_water_swap.begin();
-                water.uploadPatch();
-                q_water_swap.end();
+                // The water grid streams in slices from the per-frame call above, so the swap block
+                // no longer uploads it and this query would measure nothing (ADR 0057).
                 const t_water = nowNsIo(io);
                 q_swprops.begin();
                 {
@@ -1017,12 +1016,13 @@ pub fn main(init: std.process.Init) !void {
                 q_swprops.end();
                 swap_gpu_pending = true;
                 const t_parts = nowNsIo(io);
-                std.debug.print("swap parts: remainder {d:.2} ms | flip {d:.2} | ao {d:.2} | water {d:.2} | props+commit {d:.2}\n", .{
+                // Water is no longer part of this block: it streams a slice per frame (ADR 0057), so
+                // printing a "water" figure here would report a bracket that measures nothing.
+                std.debug.print("swap parts: remainder {d:.2} ms | flip {d:.2} | ao {d:.2} | props+commit {d:.2}\n", .{
                     @as(f64, @floatFromInt(t_flip - swap_t)) / 1e6,
                     @as(f64, @floatFromInt(t_ao - t_flip)) / 1e6,
                     @as(f64, @floatFromInt(t_water - t_ao)) / 1e6,
                     @as(f64, @floatFromInt(t_parts - t_water)) / 1e6,
-                    0.0,
                 });
                 pending = false;
                 props_ready = false;
@@ -1051,6 +1051,10 @@ pub fn main(init: std.process.Init) !void {
         const ramp = sun.ramp();
         const lighting = sun.lighting();
         const sky_sh = sun.skySh();
+        // Water streams a bounded slice per frame while a patch is pending: the swap frame used to
+        // submit the whole grid at once, which cost 4-5 ms of CPU wait (ADR 0057).
+        water.uploadPatch();
+
         if (shadow.enabled) {
             shadow.update(camera.position, player.forward(), lighting.sun_dir);
             for (0..2) |ci| {

@@ -149,8 +149,15 @@ const fragment_src =
 /// Owns the sea program, the patch grid and its per-vertex depth buffer.
 pub const WaterRenderer = struct {
     shader: Shader,
-    vao: u32 = 0,
-    vbo: u32 = 0,
+    /// Two slots: the draw reads `front` while the upload fills the other one, so a patch can be
+    /// streamed in slices without ever showing a half-written grid (ADR 0057).
+    vao: [2]u32 = .{ 0, 0 },
+    vbo: [2]u32 = .{ 0, 0 },
+    front: usize = 0,
+    /// Vertices already uploaded into the back slot for the current patch.
+    upload_cursor: usize = 0,
+    /// Vertices per call. 97x97 is 9,409 vertices, so 2,048 lands the whole grid in five frames.
+    slice_verts: usize = 2048,
     ebo: u32 = 0,
     verts: [][3]f32,
     indices: []u32,
@@ -188,9 +195,11 @@ pub const WaterRenderer = struct {
     }
 
     pub fn deinit(self: *WaterRenderer) void {
-        if (self.vao != 0) {
-            gl.DeleteVertexArrays(1, @ptrCast(&self.vao));
-            gl.DeleteBuffers(1, @ptrCast(&self.vbo));
+        for (0..2) |i| {
+            if (self.vao[i] != 0) gl.DeleteVertexArrays(1, @ptrCast(&self.vao[i]));
+            if (self.vbo[i] != 0) gl.DeleteBuffers(1, @ptrCast(&self.vbo[i]));
+        }
+        if (self.ebo != 0) {
             gl.DeleteBuffers(1, @ptrCast(&self.ebo));
         }
         std.heap.page_allocator.free(self.verts);
@@ -228,13 +237,14 @@ pub const WaterRenderer = struct {
     /// which nothing changed costs one branch.
     pub fn uploadPatch(self: *WaterRenderer) void {
         if (!self.dirty) return;
-        self.dirty = false;
-        if (self.vao == 0) {
-            gl.GenVertexArrays(1, @ptrCast(&self.vao));
-            gl.GenBuffers(1, @ptrCast(&self.vbo));
-            gl.GenBuffers(1, @ptrCast(&self.ebo));
-            gl.BindVertexArray(self.vao);
-            gl.BindBuffer(gl.ARRAY_BUFFER, self.vbo);
+        const back = 1 - self.front;
+        const total = self.verts.len;
+        if (self.vao[back] == 0) {
+            gl.GenVertexArrays(1, @ptrCast(&self.vao[back]));
+            gl.GenBuffers(1, @ptrCast(&self.vbo[back]));
+            if (self.ebo == 0) gl.GenBuffers(1, @ptrCast(&self.ebo));
+            gl.BindVertexArray(self.vao[back]);
+            gl.BindBuffer(gl.ARRAY_BUFFER, self.vbo[back]);
             gl.BindBuffer(gl.ELEMENT_ARRAY_BUFFER, self.ebo);
             gl.BufferData(gl.ELEMENT_ARRAY_BUFFER, @intCast(self.indices.len * @sizeOf(u32)), self.indices.ptr, gl.STATIC_DRAW);
             gl.EnableVertexAttribArray(0);
@@ -242,9 +252,25 @@ pub const WaterRenderer = struct {
             gl.EnableVertexAttribArray(1);
             gl.VertexAttribPointer(1, 1, gl.FLOAT, gl.FALSE, @sizeOf([3]f32), @sizeOf([2]f32));
             gl.BindVertexArray(0);
+            // Allocate the whole slot once; slices then append into existing storage.
+            gl.BindBuffer(gl.ARRAY_BUFFER, self.vbo[back]);
+            gl.BufferData(gl.ARRAY_BUFFER, @intCast(total * @sizeOf([3]f32)), null, gl.STREAM_DRAW);
+            self.upload_cursor = 0;
         }
-        gl.BindBuffer(gl.ARRAY_BUFFER, self.vbo);
-        gl.BufferData(gl.ARRAY_BUFFER, @intCast(self.verts.len * @sizeOf([3]f32)), self.verts.ptr, gl.STATIC_DRAW);
+        if (self.upload_cursor < total) {
+            const end = @min(total, self.upload_cursor + self.slice_verts);
+            const count = end - self.upload_cursor;
+            gl.BindBuffer(gl.ARRAY_BUFFER, self.vbo[back]);
+            gl.BufferSubData(
+                gl.ARRAY_BUFFER,
+                @intCast(self.upload_cursor * @sizeOf([3]f32)),
+                @intCast(count * @sizeOf([3]f32)),
+                self.verts.ptr + self.upload_cursor,
+            );
+            self.upload_cursor = end;
+            if (self.upload_cursor >= total) self.front = back; // complete: draw from it next frame
+        }
+        if (self.upload_cursor >= total) self.dirty = false;
     }
 
     /// Build and upload in one call, for the startup path.
@@ -270,7 +296,7 @@ pub const WaterRenderer = struct {
         size: f32,
         shadow: *ShadowRenderer,
     ) void {
-        if (self.vao == 0) return;
+        if (self.vao[self.front] == 0) return;
 
         gl.Enable(gl.DEPTH_TEST);
         gl.DepthMask(gl.TRUE);
@@ -293,7 +319,7 @@ pub const WaterRenderer = struct {
         self.shader.setFloat("u_fog_height", fog_height);
         self.shader.setFloat("u_fog_base", fog_base);
         self.shader.setFloat("u_time", time);
-        gl.BindVertexArray(self.vao);
+        gl.BindVertexArray(self.vao[self.front]);
         gl.DrawElements(gl.TRIANGLES, @intCast(self.indices.len), gl.UNSIGNED_INT, 0);
         gl.Disable(gl.BLEND);
     }
