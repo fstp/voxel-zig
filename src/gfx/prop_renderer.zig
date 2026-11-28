@@ -23,7 +23,22 @@ pub const Vertex = extern struct {
     rigid: f32,
     /// Local Y pivot for a rigid foliage part, in unscaled plant space. 0 for the trunk and props.
     pivot: f32,
+    /// UV for the imported-albedo/normal path. Procedural meshes carry a planar box projection;
+    /// only a GLB-imported hero mesh has real UVs, and only it samples them (u_albedo_on).
+    uv: [2]f32,
 };
+
+/// Planar box projection on the plane the normal points at, in metres-ish (0.5 cycle/metre).
+/// Procedural props never sample it; it exists so every vertex has a finite, non-degenerate UV.
+fn planarUv(p: [3]f32, n: [3]f32) [2]f32 {
+    const ax = @abs(n[0]);
+    const ay = @abs(n[1]);
+    const az = @abs(n[2]);
+    if (ay >= ax and ay >= az) return .{ p[0] * 0.5 + 0.5, p[2] * 0.5 + 0.5 };
+    if (ax >= az) return .{ p[2] * 0.5 + 0.5, p[1] * 0.5 + 0.5 };
+    return .{ p[0] * 0.5 + 0.5, p[1] * 0.5 + 0.5 };
+}
+
 
 const MeshData = struct {
     verts: std.ArrayList(Vertex) = .empty,
@@ -48,7 +63,7 @@ fn addVertex(md: *MeshData, alloc: std.mem.Allocator, p: [3]f32, n: [3]f32, c: [
 
 fn addVertexPart(md: *MeshData, alloc: std.mem.Allocator, p: [3]f32, n: [3]f32, c: [3]f32, rigid: f32, pivot: f32) !u32 {
     const i: u32 = @intCast(md.verts.items.len);
-    try md.verts.append(alloc, .{ .pos = p, .nrm = n, .col = c, .rigid = rigid, .pivot = pivot });
+    try md.verts.append(alloc, .{ .pos = p, .nrm = n, .col = c, .rigid = rigid, .pivot = pivot, .uv = planarUv(p, n) });
     return i;
 }
 
@@ -131,6 +146,7 @@ fn appendTransformed(dst: *MeshData, src: *const MeshData, alloc: std.mem.Alloca
             .col = v.col,
             .rigid = 0.0,
             .pivot = 0.0,
+            .uv = v.uv,
         });
     }
     for (src.idx.items) |i| try dst.idx.append(alloc, base + i);
@@ -292,6 +308,7 @@ const vertex_src: [:0]const u8 =
     \\layout(location = 4) in vec3 a_ipos;
     \\layout(location = 5) in vec3 a_imisc; // yaw, scale, tint
     \\layout(location = 6) in float a_pivot;
+    \\layout(location = 7) in vec2 a_uv;
     \\uniform mat4 u_view_proj;
     \\uniform vec3 u_eye;
     \\uniform float u_time;
@@ -300,6 +317,7 @@ const vertex_src: [:0]const u8 =
     \\out vec3 v_col;
     \\out vec3 v_nrm;
     \\out vec3 v_world;
+    \\out vec2 v_uv;
     \\void main() {
     \\    float yaw = a_imisc.x;
     \\    float scale = a_imisc.y;
@@ -318,6 +336,7 @@ const vertex_src: [:0]const u8 =
     \\    v_world = world;
     \\    v_nrm = vec3(a_nrm.x * c - a_nrm.z * s, a_nrm.y, a_nrm.x * s + a_nrm.z * c);
     \\    v_col = a_col * (0.80 + 0.45 * tint);
+    \\    v_uv = a_uv;
     \\    gl_Position = u_view_proj * vec4(world, 1.0);
     \\}
 ;
@@ -327,6 +346,7 @@ const fragment_src: [:0]const u8 =
     \\in vec3 v_col;
     \\in vec3 v_nrm;
     \\in vec3 v_world;
+    \\in vec2 v_uv;
     \\uniform vec3 u_eye;
     \\uniform vec3 u_sun_dir;
     \\uniform vec3 u_sun_colour;
@@ -345,6 +365,10 @@ const fragment_src: [:0]const u8 =
     \\uniform sampler2D u_rock_tex1;
     \\uniform sampler2D u_rock_tex2;
     \\uniform float u_rock_tex_enabled;
+    \\uniform sampler2D u_albedo_tex;
+    \\uniform sampler2D u_normal_tex;
+    \\uniform float u_albedo_on;
+    \\uniform float u_normal_on;
     \\out vec4 frag;
     \\mat2 rockRot(float a) { return mat2(cos(a), -sin(a), sin(a), cos(a)); }
     \\vec3 rockTexture(vec3 world, vec3 n, vec3 view) {
@@ -404,9 +428,33 @@ const fragment_src: [:0]const u8 =
     \\    float s1 = shadowCascade(u_light_vp[1], u_shadow1, world, n);
     \\    return mix(s0, s1, smoothstep(55.0, 75.0, d));
     \\}
+    \\// Tangent frame from screen-space derivatives of world position and UV: an imported mesh has
+    \\// no tangent attribute, and the derivative cross products also carry the UV winding, so a
+    \\// mirrored UV island flips B instead of shading inside-out.
+    \\vec3 normalMapped(vec3 n) {
+    \\    vec3 dpx = dFdx(v_world);
+    \\    vec3 dpy = dFdy(v_world);
+    \\    vec2 dux = dFdx(v_uv);
+    \\    vec2 duy = dFdy(v_uv);
+    \\    vec3 dp2perp = cross(dpy, n);
+    \\    vec3 dp1perp = cross(n, dpx);
+    \\    vec3 T = dp2perp * dux.x + dp1perp * dux.y;
+    \\    vec3 B = dp2perp * duy.x + dp1perp * duy.y;
+    \\    vec3 t = T;
+    \\    if (dot(t, t) < 1e-12) {
+    \\        t = cross(n, vec3(0.0, 0.0, 1.0));
+    \\        if (dot(t, t) < 1e-12) t = cross(n, vec3(0.0, 1.0, 0.0));
+    \\    }
+    \\    t = normalize(t - n * dot(n, t)); // Gram-Schmidt against the interpolated normal
+    \\    vec3 b = cross(n, t);
+    \\    if (dot(b, B) < 0.0) b = -b;
+    \\    vec3 tn = texture(u_normal_tex, v_uv).xyz * 2.0 - 1.0;
+    \\    return normalize(t * tn.x + b * tn.y + n * tn.z);
+    \\}
     \\void main() {
     \\    vec3 n = normalize(v_nrm);
     \\    if (!gl_FrontFacing) n = -n;
+    \\    if (u_normal_on > 0.5) n = normalMapped(n);
     \\    float ndl = max(dot(n, u_sun_dir), 0.0);
     \\    vec3 amb = mix(u_ambient_ground, u_ambient_sky, n.y * 0.5 + 0.5);
     \\    float shadow = sunShadow(v_world, n);
@@ -415,6 +463,9 @@ const fragment_src: [:0]const u8 =
     \\    if (u_rock_tex_enabled > 0.5) {
     \\        albedo = mix(albedo, rockTexture(v_world, n, v_world - u_eye), 0.80);
     \\    }
+    \\    // The GLB albedo is sRGB data in an SRGB8_ALPHA8 texture, so the sampler returns linear
+    \\    // values and multiplying the (white) vertex colour keeps the linear pipeline intact.
+    \\    if (u_albedo_on > 0.5) albedo = v_col * texture(u_albedo_tex, v_uv).rgb;
     \\    vec3 c = albedo * (amb * 2.0 + u_sun_colour * ndl * 0.85 * shadow) * 0.20;
     \\    c = clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);
     \\    vec3 outc = pow(max(c, 0.0), vec3(0.4545));
@@ -543,6 +594,25 @@ pub const PropRenderer = struct {
     shore_instances: u32 = 0,
     shore_count: usize = 0,
     rock_tex: [3]u32 = .{ 0, 0, 0 },
+    /// Imported hero prop (VOXEL_HERO_GLB): albedo on texture unit 3, tangent normal on unit 4.
+    hero_mesh: Mesh = .{},
+    hero_instances: u32 = 0,
+    hero_ready: bool = false,
+    hero_rock_count: usize = 0,
+    hero_sel_valid: bool = false,
+    hero_sel_eye: Vec3 = Vec3.init(0, 0, 0),
+    albedo_tex: u32 = 0,
+    normal_tex: u32 = 0,
+    /// Verification aid: VOXEL_HERO_NORMAL=0 renders the same rock with the normal map off, so a
+    /// screenshot pair isolates the tangent-space relief from the albedo and the geometry.
+    hero_use_normal: bool = true,
+    albedo_size: [2]u32 = .{ 0, 0 },
+    normal_size: [2]u32 = .{ 0, 0 },
+    /// Owner copy of the scatter's rock list: hero selection indexes it without the caller
+    /// having to hand the slice in every frame, and a patch swap replaces it wholesale.
+    rocks: std.ArrayList(Prop) = .empty,
+    /// Scratch list of rocks that stay on the procedural mesh while the hero path is on.
+    hero_rest: std.ArrayList(Prop) = .empty,
     /// World-unit distance at which per-part wind fades out; set by the app from its screen error.
     animation_cutoff: f32 = 95.0,
     animation_fade: f32 = 15.0,
@@ -625,8 +695,13 @@ pub const PropRenderer = struct {
     }
 
     pub fn deinit(self: *PropRenderer, alloc: std.mem.Allocator) void {
-        _ = alloc;
+        self.rocks.deinit(alloc);
+        self.hero_rest.deinit(alloc);
         self.clearAggregates();
+        if (self.hero_mesh.vao != 0) destroyMesh(&self.hero_mesh);
+        if (self.hero_instances != 0) gl.DeleteBuffers(1, @ptrCast(&self.hero_instances));
+        if (self.albedo_tex != 0) gl.DeleteTextures(1, @ptrCast(&self.albedo_tex));
+        if (self.normal_tex != 0) gl.DeleteTextures(1, @ptrCast(&self.normal_tex));
         self.assets.deinit();
         for (0..3) |i| {
             if (self.tree_instances[i] != 0) gl.DeleteBuffers(1, @ptrCast(&self.tree_instances[i]));
@@ -699,6 +774,7 @@ pub const PropRenderer = struct {
                 },
                 .rigid = 0,
                 .pivot = 0,
+                .uv = v.uv,
             });
         }
         try md.idx.appendSlice(alloc, glb_mesh.idx.items);
@@ -712,8 +788,209 @@ pub const PropRenderer = struct {
         return tris;
     }
 
-    pub fn uploadRocks(self: *PropRenderer, rocks: []const Prop) void {
+    /// Imports a GLB as the rock layer's "hero" prop (VOXEL_HERO_GLB): scaled so its widest
+    /// horizontal extent is `target_width` metres, centred on the instance position and standing
+    /// on it (the scatter's Prop only carries a yaw), with the material's albedo and tangent-space
+    /// normal map decoded out of the GLB itself.
+    pub fn loadHeroGlb(self: *PropRenderer, alloc: std.mem.Allocator, io: std.Io, path: []const u8, target_width: f32) !usize {
+        var glb_mesh = try glb.loadFile(alloc, io, path, 2.2);
+        defer glb_mesh.deinit(alloc);
+        if (glb_mesh.verts.items.len == 0) return error.EmptyGlb;
+
+        var lo = [3]f32{ std.math.floatMax(f32), std.math.floatMax(f32), std.math.floatMax(f32) };
+        var hi = [3]f32{ -std.math.floatMax(f32), -std.math.floatMax(f32), -std.math.floatMax(f32) };
+        for (glb_mesh.verts.items) |v| {
+            for (0..3) |c| {
+                lo[c] = @min(lo[c], v.pos[c]);
+                hi[c] = @max(hi[c], v.pos[c]);
+            }
+        }
+        const width = @max(hi[0] - lo[0], hi[2] - lo[2]);
+        const scale = if (width > 1e-6) target_width / width else 1.0;
+        const cx = (lo[0] + hi[0]) * 0.5;
+        const cz = (lo[2] + hi[2]) * 0.5;
+
+        var md = MeshData{};
+        errdefer md.deinit(alloc);
+        try md.verts.ensureTotalCapacity(alloc, glb_mesh.verts.items.len);
+        for (glb_mesh.verts.items) |v| {
+            md.verts.appendAssumeCapacity(.{
+                .pos = .{ (v.pos[0] - cx) * scale, (v.pos[1] - lo[1]) * scale, (v.pos[2] - cz) * scale },
+                .nrm = v.nrm,
+                .col = v.col,
+                .rigid = 0,
+                .pivot = 0,
+                .uv = v.uv,
+            });
+        }
+        try md.idx.appendSlice(alloc, glb_mesh.idx.items);
+        const tris = md.idx.items.len / 3;
+
+        if (self.hero_mesh.vao != 0) destroyMesh(&self.hero_mesh);
+        if (self.hero_instances == 0) gl.GenBuffers(1, @ptrCast(&self.hero_instances));
+        self.hero_mesh = try uploadMesh(alloc, &md, self.hero_instances);
+
+        stb.stbi_set_flip_vertically_on_load(0);
+        if (glb_mesh.albedo) |img| {
+            self.albedo_tex = try uploadEncodedTexture(img.bytes, gl.SRGB8_ALPHA8, &self.albedo_size);
+        }
+        if (glb_mesh.normal) |img| {
+            self.normal_tex = try uploadEncodedTexture(img.bytes, gl.RGBA8, &self.normal_size);
+        }
+        gl.BindTexture(gl.TEXTURE_2D, 0);
+        self.hero_ready = true;
+        self.hero_sel_valid = false;
+        std.debug.print(
+            "hero glb: {s}: {d} triangles, source {d:.3} x {d:.3} x {d:.3} m, scale {d:.3} -> {d:.2} m wide; albedo {s} {d}x{d}, normal {s} {d}x{d}\n",
+            .{
+                path,                                                  tris,
+                hi[0] - lo[0],                                         hi[1] - lo[1],
+                hi[2] - lo[2],                                         scale,
+                target_width,                                          if (self.albedo_tex != 0) "yes" else "no",
+                self.albedo_size[0],                                   self.albedo_size[1],
+                if (self.normal_tex != 0) "yes" else "no",             self.normal_size[0],
+                self.normal_size[1],
+            },
+        );
+        return tris;
+    }
+
+    pub const HERO_ROCKS: usize = 16;
+
+    /// Promotes the HERO_ROCKS scatter rocks nearest the eye (and in front of it) to the imported
+    /// mesh and leaves every other rock on the procedural path, reusing the rock instance buffer
+    /// so the rock VAO keeps its own instance binding. Cached on the eye position: a static pose
+    /// uploads once, a moving camera re-splits every 3 m.
+    fn updateHeroSelection(self: *PropRenderer, alloc: std.mem.Allocator, eye: Vec3, forward: Vec3) void {
+        if (!self.hero_ready) return;
+        if (self.hero_sel_valid) {
+            const dx = eye.x - self.hero_sel_eye.x;
+            const dz = eye.z - self.hero_sel_eye.z;
+            if (dx * dx + dz * dz < 9.0) return;
+        }
+        const rocks = self.rocks.items;
+
+        var chosen: [HERO_ROCKS]usize = undefined;
+        var dist2: [HERO_ROCKS]f32 = undefined;
+        var n: usize = 0;
+        for (rocks, 0..) |r, i| {
+            const dx = r.pos[0] - eye.x;
+            const dz = r.pos[2] - eye.z;
+            const d2 = dx * dx + dz * dz;
+            if (d2 < 1.0) continue; // the camera is standing in it: a hero there fills the screen
+            const len = @sqrt(d2);
+            if ((dx * forward.x + dz * forward.z) / @max(len, 1e-4) < 0.10) continue; // behind the eye
+            if (n == HERO_ROCKS and d2 >= dist2[HERO_ROCKS - 1]) continue;
+            var slot: usize = if (n < HERO_ROCKS) n else HERO_ROCKS - 1;
+            while (slot > 0 and dist2[slot - 1] > d2) : (slot -= 1) {
+                chosen[slot] = chosen[slot - 1];
+                dist2[slot] = dist2[slot - 1];
+            }
+            chosen[slot] = i;
+            dist2[slot] = d2;
+            if (n < HERO_ROCKS) n += 1;
+        }
+
+        var hero: [HERO_ROCKS]Prop = undefined;
+        for (chosen[0..n], 0..) |ri, k| {
+            const r = rocks[ri];
+            // tint 0.4444 is the vertex shader's neutral (0.80 + 0.45 * tint == 1.0), so the sampled
+            // albedo is not tinted twice; scale 1 because the mesh is already scaled.
+            hero[k] = .{ .pos = r.pos, .yaw = r.yaw, .scale = 1.0, .tint = 0.4444 };
+        }
+        gl.BindBuffer(gl.ARRAY_BUFFER, self.hero_instances);
+        gl.BufferData(gl.ARRAY_BUFFER, @intCast(n * @sizeOf(Prop)), &hero, gl.STATIC_DRAW);
+        self.hero_rock_count = n;
+
+        self.hero_rest.clearRetainingCapacity();
+        self.hero_rest.ensureTotalCapacity(alloc, rocks.len) catch {
+            self.hero_rock_count = 0;
+            self.hero_sel_valid = false;
+            return;
+        };
+        self.hero_rest.appendSliceAssumeCapacity(rocks);
+        var w: usize = 0;
+        for (self.hero_rest.items, 0..) |r, i| {
+            var promoted = false;
+            for (chosen[0..n]) |ri| {
+                if (ri == i) {
+                    promoted = true;
+                    break;
+                }
+            }
+            if (!promoted) {
+                self.hero_rest.items[w] = r;
+                w += 1;
+            }
+        }
+        self.hero_rest.items.len = w;
+        self.rock_count = w;
+        if (w > 0) {
+            gl.BindBuffer(gl.ARRAY_BUFFER, self.rock_instances);
+            gl.BufferData(gl.ARRAY_BUFFER, @intCast(w * @sizeOf(Prop)), self.hero_rest.items.ptr, gl.STATIC_DRAW);
+        }
+        self.hero_sel_eye = eye;
+        self.hero_sel_valid = true;
+        std.debug.print("hero rocks: {d} nearest in front of the eye ({d:.1}..{d:.1} m) on the imported mesh, {d} procedural rocks kept\n", .{
+            n,
+            if (n > 0) @sqrt(dist2[0]) else 0.0,
+            if (n > 0) @sqrt(dist2[n - 1]) else 0.0,
+            w,
+        });
+    }
+
+    /// The rock layer for one frame: the imported hero mesh at the nearest scatter positions when
+    /// VOXEL_HERO_GLB loaded, then every remaining rock procedurally. With no hero this is exactly
+    /// drawRocks, so the procedural path is untouched.
+    pub fn drawRocksWithHero(
+        self: *PropRenderer,
+        alloc: std.mem.Allocator,
+        view_projection: Mat4,
+        eye: Vec3,
+        forward: Vec3,
+        sun_dir: Vec3,
+        sun_colour: Vec3,
+        ambient_sky: Vec3,
+        ambient_ground: Vec3,
+        fog_colour: Vec3,
+        fog_sun: Vec3,
+        fog_density: f32,
+        fog_height: f32,
+        fog_base: f32,
+        time: f32,
+        shadow: *ShadowRenderer,
+    ) void {
+        if (!self.hero_ready) {
+            self.drawRocks(view_projection, eye, sun_dir, sun_colour, ambient_sky, ambient_ground, fog_colour, fog_sun, fog_density, fog_height, fog_base, time, shadow);
+            return;
+        }
+        self.updateHeroSelection(alloc, eye, forward);
+        if (self.hero_rock_count > 0) {
+            self.begin(view_projection, eye, sun_dir, sun_colour, ambient_sky, ambient_ground, fog_colour, fog_sun, fog_density, fog_height, fog_base, time, shadow);
+            const names = [_][:0]const u8{ "u_albedo_tex", "u_normal_tex" };
+            const units = [_]u32{ 3, 4 };
+            const tex = [_]u32{ self.albedo_tex, self.normal_tex };
+            for (names, 0..) |name, i| {
+                self.shader.setInt(name, @intCast(units[i]));
+                gl.ActiveTexture(gl.TEXTURE0 + units[i]);
+                gl.BindTexture(gl.TEXTURE_2D, tex[i]);
+            }
+            self.shader.setFloat("u_albedo_on", if (self.albedo_tex != 0) 1.0 else 0.0);
+            self.shader.setFloat("u_normal_on", if (self.normal_tex != 0 and self.hero_use_normal) 1.0 else 0.0);
+            self.shader.setFloat("u_rock_tex_enabled", 0.0);
+            gl.BindVertexArray(self.hero_mesh.vao);
+            gl.DrawElementsInstanced(gl.TRIANGLES, @intCast(self.hero_mesh.index_count), gl.UNSIGNED_INT, 0, @intCast(self.hero_rock_count));
+        }
+        // The remainder (all rocks when the hero draw was skipped) via the procedural path, which
+        // also resets u_albedo_on/u_normal_on in begin().
+        self.drawRocks(view_projection, eye, sun_dir, sun_colour, ambient_sky, ambient_ground, fog_colour, fog_sun, fog_density, fog_height, fog_base, time, shadow);
+    }
+
+    pub fn uploadRocks(self: *PropRenderer, alloc: std.mem.Allocator, rocks: []const Prop) void {
         self.rock_count = rocks.len;
+        self.hero_sel_valid = false;
+        self.rocks.clearRetainingCapacity();
+        self.rocks.appendSlice(alloc, rocks) catch {};
         if (rocks.len == 0) return;
         gl.BindBuffer(gl.ARRAY_BUFFER, self.rock_instances);
         gl.BufferData(gl.ARRAY_BUFFER, @intCast(rocks.len * @sizeOf(Prop)), rocks.ptr, gl.STATIC_DRAW);
@@ -864,6 +1141,10 @@ pub const PropRenderer = struct {
     }
 
     pub fn drawRocksDepth(self: *PropRenderer, view_projection: Mat4, time: f32, eye: Vec3) void {
+        // Selection from the previous colour pass; one frame stale at worst, invisible for a shadow.
+        if (self.hero_ready and self.hero_rock_count > 0) {
+            self.drawDepthMesh(&self.hero_mesh, self.hero_instances, self.hero_rock_count, view_projection, time, eye);
+        }
         self.drawDepthMesh(self.assets.get(.rock), self.rock_instances, self.rock_count, view_projection, time, eye);
     }
 
@@ -1122,6 +1403,9 @@ pub const PropRenderer = struct {
         self.shader.setFloat("u_time", time);
         self.shader.setFloat("u_anim_cutoff", self.animation_cutoff);
         self.shader.setFloat("u_anim_fade", self.animation_fade);
+        // Imported albedo/normal sampling is opt-in per draw; every other draw starts clean.
+        self.shader.setFloat("u_albedo_on", 0.0);
+        self.shader.setFloat("u_normal_on", 0.0);
     }
 
     fn drawLod(self: *PropRenderer, lod: usize, props: []const Prop, time: f32) void {
@@ -1146,6 +1430,28 @@ pub const PropRenderer = struct {
         const len = @sqrt(tx * tx + y * y + tz * tz);
         return Vec3.init(tx / len, y / len, tz / len);
     }
+/// Decodes one encoded image (JPEG/PNG) with stb and uploads it with mipmaps. `internal` is
+/// SRGB8_ALPHA8 for colour data and RGBA8 for anything that is not a colour (normal maps).
+fn uploadEncodedTexture(bytes: []const u8, comptime internal: gl.int, size_out: *[2]u32) !u32 {
+    var w: c_int = 0;
+    var h: c_int = 0;
+    var channels: c_int = 0;
+    const pixels = stb.stbi_load_from_memory(bytes.ptr, @intCast(bytes.len), &w, &h, &channels, 4) orelse
+        return error.TextureDecode;
+    defer stb.stbi_image_free(pixels);
+    var tex: u32 = 0;
+    gl.GenTextures(1, @ptrCast(&tex));
+    gl.BindTexture(gl.TEXTURE_2D, tex);
+    gl.TexImage2D(gl.TEXTURE_2D, 0, internal, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+    gl.GenerateMipmap(gl.TEXTURE_2D);
+    size_out.* = .{ @intCast(w), @intCast(h) };
+    return tex;
+}
+
 fn uploadMesh(alloc: std.mem.Allocator, md: *MeshData, instance_vbo: u32) !Mesh {
     var m = Mesh{};
     m.index_count = md.idx.items.len;
@@ -1168,6 +1474,10 @@ fn uploadMesh(alloc: std.mem.Allocator, md: *MeshData, instance_vbo: u32) !Mesh 
     gl.VertexAttribPointer(3, 1, gl.FLOAT, gl.FALSE, @sizeOf(Vertex), @sizeOf([3]f32) * 3);
     gl.EnableVertexAttribArray(6);
     gl.VertexAttribPointer(6, 1, gl.FLOAT, gl.FALSE, @sizeOf(Vertex), @sizeOf([3]f32) * 3 + @sizeOf(f32));
+    // UVs sit after pos/nrm/col/rigid/pivot (44 bytes on this ABI), not at a padded 48: the
+    // offset comes from @offsetOf so a Vertex layout change cannot silently shift the sampler.
+    gl.EnableVertexAttribArray(7);
+    gl.VertexAttribPointer(7, 2, gl.FLOAT, gl.FALSE, @sizeOf(Vertex), @offsetOf(Vertex, "uv"));
 
     gl.BindBuffer(gl.ARRAY_BUFFER, instance_vbo);
     gl.EnableVertexAttribArray(4);

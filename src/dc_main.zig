@@ -455,7 +455,7 @@ pub fn main(init: std.process.Init) !void {
     }
     var props = try PropRenderer.init(alloc);
     defer props.deinit(alloc);
-    props.uploadRocks(scatter.rocks.items);
+    props.uploadRocks(alloc, scatter.rocks.items);
     props.uploadBushes(scatter.bushes.items);
     props.uploadSnow(scatter.snow.items);
     props.uploadShore(scatter.shore.items);
@@ -471,6 +471,20 @@ pub fn main(init: std.process.Init) !void {
             };
             if (tris > 0) std.debug.print("tree glb: {s} as LOD0, {d} triangles, scaled to 6.5 m\n", .{ path, tris });
         }
+    }
+    // Hero prop: draw the nearest scatter rocks from an imported GLB with its albedo + normal map.
+    // Off by default; the procedural rock layer is untouched when the flag is absent.
+    if (init.environ_map.get("VOXEL_HERO_GLB")) |path| {
+        if (path.len > 0) {
+            const tris = props.loadHeroGlb(alloc, io, path, 1.2) catch |err| blk: {
+                std.debug.print("hero glb: failed to load {s} ({s}); procedural rocks kept\n", .{ path, @errorName(err) });
+                break :blk 0;
+            };
+            if (tris > 0) std.debug.print("hero glb: {s} loaded, {d} triangles\n", .{ path, tris });
+        }
+    }
+    if (init.environ_map.get("VOXEL_HERO_NORMAL")) |raw| {
+        if (raw.len > 0 and raw[0] == '0') props.hero_use_normal = false;
     }
     if (init.environ_map.get("VOXEL_TREE_FORCE_LOD")) |raw| {
         if (raw.len > 0) {
@@ -916,7 +930,7 @@ pub fn main(init: std.process.Init) !void {
                 q_swprops.begin();
                 {
                     const dropped = stream.commit(alloc);
-                    props.uploadRocks(scatter.rocks.items);
+                    props.uploadRocks(alloc, scatter.rocks.items);
                     props.uploadBushes(scatter.bushes.items);
                     props.uploadSnow(scatter.snow.items);
                     props.uploadShore(scatter.shore.items);
@@ -1050,7 +1064,7 @@ pub fn main(init: std.process.Init) !void {
             props.logTreeStats();
             tree_stats_logged = true;
         }
-        props.drawRocks(vp, camera.position, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow);
+        props.drawRocksWithHero(alloc, vp, camera.position, player.forward(), lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow);
         props.drawBushes(vp, camera.position, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow);
         props.drawSnow(vp, camera.position, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow);
         props.drawShore(vp, camera.position, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow);
