@@ -904,7 +904,12 @@ pub const PropRenderer = struct {
         return tris;
     }
 
-    pub const HERO_ROCKS: usize = 16;
+    /// Imported near-rocks. The full-resolution Poly Haven rock is 3,304 triangles, so the budget is
+    /// a distance rule rather than "the nearest N": 96 of them is ~317k triangles, which the props
+    /// pass only pays for in the ring that is close enough to tell the difference (ADR 0052).
+    pub const HERO_ROCKS: usize = 96;
+    /// Metres. Rocks beyond this keep the procedural mesh regardless of how many slots are free.
+    pub const HERO_DISTANCE: f32 = 32.0;
 
     /// Promotes the HERO_ROCKS scatter rocks nearest the eye (and in front of it) to the imported
     /// mesh and leaves every other rock on the procedural path, reusing the rock instance buffer
@@ -929,6 +934,7 @@ pub const PropRenderer = struct {
             if (d2 < 1.0) continue; // the camera is standing in it: a hero there fills the screen
             const len = @sqrt(d2);
             if ((dx * forward.x + dz * forward.z) / @max(len, 1e-4) < 0.10) continue; // behind the eye
+            if (d2 > HERO_DISTANCE * HERO_DISTANCE) continue; // too far to tell the mesh from the proxy
             if (n == HERO_ROCKS and d2 >= dist2[HERO_ROCKS - 1]) continue;
             var slot: usize = if (n < HERO_ROCKS) n else HERO_ROCKS - 1;
             while (slot > 0 and dist2[slot - 1] > d2) : (slot -= 1) {
