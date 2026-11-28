@@ -25,6 +25,151 @@ pub const Prop = extern struct {
     tint: f32,
 };
 
+// Visual footprints of the props that can swallow a grass clump: the radius of the mesh that
+// actually sits on the ground, in metres at scale 1, and the height of the mesh's top above
+// `Prop.pos[1]`. `prop_renderer.zig` builds the trunk, bush and boulder from these same numbers,
+// so the blocker footprint is the silhouette the player sees and cannot drift from the art. A
+// tree's 3 m scatter spacing is deliberately NOT used as a blocker: that would delete a 3 m
+// circle of meadow around every trunk.
+pub const TREE_TRUNK_RADIUS: f32 = 0.19;
+pub const TREE_TRUNK_TOP: f32 = 2.20;
+pub const BUSH_RADIUS: f32 = 0.60;
+pub const BUSH_TOP: f32 = 0.92;
+pub const ROCK_RADIUS: f32 = 0.50;
+pub const ROCK_TOP: f32 = 0.45;
+
+/// Props that can swallow a grass clump, tagged by kind and reduced to the footprint that matters.
+pub const BlockerKind = enum(u8) { tree, bush, rock };
+
+pub const Blocker = struct {
+    pos: [3]f32,
+    /// Footprint radius in metres, already multiplied by the instance's scale.
+    radius: f32,
+    /// World Y of the prop's top; a blade rooted above it cannot be inside the prop.
+    top: f32,
+    kind: BlockerKind,
+};
+
+/// Uniform hash grid over a patch's blockers, cell `CELL` metres. Built once per props build:
+/// `buildProps` runs per 256 m patch while `buildBladesCell` runs per 32 m cell, so one index
+/// serves every partition of the patch and is never rebuilt per cell. The entries are copies of
+/// the prop footprints, so the index stays valid after the `Scatter` it was built from is replaced
+/// (a worker job may still be reading it across a patch swap).
+pub const BlockerIndex = struct {
+    pub const CELL: f32 = 4.0;
+
+    const Bucket = struct { start: u32, len: u32 };
+
+    items: []Blocker = &.{},
+    cells: std.AutoHashMapUnmanaged(u64, Bucket) = .empty,
+    max_radius: f32 = 0.0,
+
+    /// One entry per tree, bush and rock (boulders and the small pebbles included: a pebble's
+    /// footprint is a few centimetres, so it only rejects a clump centred on top of it).
+    pub fn init(
+        alloc: std.mem.Allocator,
+        trees: []const Prop,
+        bushes: []const Prop,
+        rocks: []const Prop,
+    ) !BlockerIndex {
+        var self = BlockerIndex{};
+        errdefer self.deinit(alloc);
+        const total = trees.len + bushes.len + rocks.len;
+        if (total == 0) return self;
+        self.items = try alloc.alloc(Blocker, total);
+        var i: usize = 0;
+        for (trees) |p| self.add(&i, p, .tree, TREE_TRUNK_RADIUS, TREE_TRUNK_TOP);
+        for (bushes) |p| self.add(&i, p, .bush, BUSH_RADIUS, BUSH_TOP);
+        for (rocks) |p| self.add(&i, p, .rock, ROCK_RADIUS, ROCK_TOP);
+
+        // Group by cell, then one bucket per cell. Sorting keeps the buckets contiguous and makes
+        // the build a single pass instead of a per-cell allocation.
+        std.mem.sortUnstable(Blocker, self.items, {}, struct {
+            fn lt(_: void, a: Blocker, b: Blocker) bool {
+                return cellKey(a.pos[0], a.pos[2]) < cellKey(b.pos[0], b.pos[2]);
+            }
+        }.lt);
+        try self.cells.ensureTotalCapacity(alloc, @intCast(@min(total, 4096)));
+        var idx: usize = 0;
+        while (idx < self.items.len) {
+            const key = cellKey(self.items[idx].pos[0], self.items[idx].pos[2]);
+            var end = idx + 1;
+            while (end < self.items.len and cellKey(self.items[end].pos[0], self.items[end].pos[2]) == key) : (end += 1) {}
+            try self.cells.put(alloc, key, .{ .start = @intCast(idx), .len = @intCast(end - idx) });
+            idx = end;
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *BlockerIndex, alloc: std.mem.Allocator) void {
+        if (self.items.len != 0) alloc.free(self.items);
+        self.cells.deinit(alloc);
+        self.* = .{};
+    }
+
+    pub fn count(self: *const BlockerIndex) usize {
+        return self.items.len;
+    }
+
+    fn add(self: *BlockerIndex, i: *usize, p: Prop, kind: BlockerKind, radius: f32, top: f32) void {
+        self.items[i.*] = .{
+            .pos = p.pos,
+            .radius = radius * p.scale,
+            .top = p.pos[1] + top * p.scale,
+            .kind = kind,
+        };
+        self.max_radius = @max(self.max_radius, self.items[i.*].radius);
+        i.* += 1;
+    }
+
+    fn cellCoord(v: f32) i32 {
+        return @intFromFloat(@floor(v / CELL));
+    }
+
+    fn cellKey(x: f32, z: f32) u64 {
+        return packKey(cellCoord(x), cellCoord(z));
+    }
+
+    fn packKey(cx: i32, cz: i32) u64 {
+        return (@as(u64, @bitCast(@as(i64, cx))) << 32) ^ @as(u64, @bitCast(@as(i64, cz)));
+    }
+
+    /// First blocker whose footprint contains (x, z), when the blade base at `y` is below the
+    /// prop's top. `pad` widens the footprint (0 = the mesh itself). Read-only and allocation-free
+    /// so the blade worker can call it off the main thread.
+    pub fn anyWithin(self: *const BlockerIndex, x: f32, z: f32, y: f32, pad: f32) ?*const Blocker {
+        if (self.items.len == 0) return null;
+        const reach = self.max_radius + @max(pad, 0.0);
+        const lo_x = cellCoord(x - reach);
+        const hi_x = cellCoord(x + reach);
+        const lo_z = cellCoord(z - reach);
+        const hi_z = cellCoord(z + reach);
+        var cz = lo_z;
+        while (cz <= hi_z) : (cz += 1) {
+            var cx = lo_x;
+            while (cx <= hi_x) : (cx += 1) {
+                const bucket = self.cells.get(packKey(cx, cz)) orelse continue;
+                const slice = self.items[bucket.start .. bucket.start + bucket.len];
+                for (slice) |*b| {
+                    if (y >= b.top) continue; // blade base above the prop: nothing to intersect
+                    const dx = x - b.pos[0];
+                    const dz = z - b.pos[2];
+                    const r = b.radius + pad;
+                    if (dx * dx + dz * dz <= r * r) return b;
+                }
+            }
+        }
+        return null;
+    }
+};
+
+/// True when a blade rooted at (x, z, y) sits inside a prop footprint. Null blockers (tests, the
+/// first build before any props exist) accept everything, exactly as before the index existed.
+fn insideProp(blockers: ?*const BlockerIndex, x: f32, z: f32, y: f32) bool {
+    const index = blockers orelse return false;
+    return index.anyWithin(x, z, y, 0.0) != null;
+}
+
 pub const Scatter = struct {
     blades: std.ArrayList(Blade) = .empty,
     trees: std.ArrayList(Prop) = .empty,
@@ -113,16 +258,39 @@ fn blocked(edits: []const dcw.Edit, x: f32, z: f32) bool {
     return false;
 }
 
+/// Dense-clump lattice: 1.3 m cells, jittered centres, radius 1.0-2.1 m. The builder and its
+/// tests share these so "a clump centre" means one thing everywhere.
+pub const CLUMP_STEP: f32 = 1.30;
+pub const CLUMP_RADIUS_MIN: f32 = 1.00;
+pub const CLUMP_RADIUS_MAX: f32 = 2.10;
+
+/// World-anchored centre of the candidate clump in lattice cell (ix, iz). The acceptance gates
+/// (density, slope, pebbles) are applied by the builder, not here.
+pub fn clumpCentre(ix: i32, iz: i32) [2]f32 {
+    const xc = (@as(f32, @floatFromInt(ix)) + 0.5) * CLUMP_STEP;
+    const zc = (@as(f32, @floatFromInt(iz)) + 0.5) * CLUMP_STEP;
+    return .{
+        xc + (rand01(ix, iz, 0xC102) - 0.5) * CLUMP_STEP * 0.55,
+        zc + (rand01(ix, iz, 0xC103) - 0.5) * CLUMP_STEP * 0.55,
+    };
+}
+
 
 /// Blades for one 32 m partition. Same world lattice, same hashes and the same 2 m height
 /// lattice values as the whole-patch build, because the local grid is anchored on the global
 /// 2 m grid; the 8 m halo covers the normal sampling and the blades a tuft spills outside.
+///
+/// `blockers` is the patch's prop index. When present, a tuft whose centre falls inside a prop
+/// footprint is dropped whole: the tuft is 1-2 m wide, so testing each blade would cost a query
+/// per blade and would only thin the tuft instead of removing the tuft the player sees growing out
+/// of the rock. Null keeps the pre-index behaviour for tests and for call sites with no props yet.
 pub fn buildBladesCell(
     alloc: std.mem.Allocator,
     edits: []const dcw.Edit,
     cell_cx: i32,
     cell_cz: i32,
     out: *std.ArrayList(Blade),
+    blockers: ?*const BlockerIndex,
 ) !void {
     const HALO: f32 = 8.0;
     const N: usize = 25; // 48 m at 2 m: the 32 m cell plus an 8 m halo each side
@@ -185,6 +353,9 @@ pub fn buildBladesCell(
                 const flower = rand01(ix, iz, 0xF10A) < 0.02 and ny > 0.82;
                 const tint = rand01(ix, iz, 0x1234);
                 const h = dcw.heightAt(px, pz) + micro;
+                // A lone blade is its own clump: test the blade's own base, which is exact and
+                // cheap (one query per accepted blade out of the 0.25 m lattice).
+                if (insideProp(blockers, px, pz, h)) continue;
                 try out.append(alloc, .{
                     .pos = .{ px, h - 0.02, pz },
                     .yaw = rand01(ix, iz, 0xA5A5) * std.math.tau,
@@ -201,7 +372,7 @@ pub fn buildBladesCell(
     // uniform carpet. Every clump centre, its radius and every blade offset are hashed from the
     // world cell, so the patches stay put when the streaming patch moves.
     {
-        const clump_step: f32 = 1.3;
+        const clump_step: f32 = CLUMP_STEP;
         const cell_lo_x = @as(f32, @floatFromInt(cell_cx)) * CELL_M;
         const cell_hi_x = cell_lo_x + CELL_M;
         const cell_lo_z = @as(f32, @floatFromInt(cell_cz)) * CELL_M;
@@ -227,8 +398,9 @@ pub fn buildBladesCell(
                 const clump_prob = 0.55 + 0.40 * t;
                 if (rand01(ix, iz, 0xC101) > clump_prob) continue;
 
-                const cx = xc + (rand01(ix, iz, 0xC102) - 0.5) * clump_step * 0.55;
-                const cz = zc + (rand01(ix, iz, 0xC103) - 0.5) * clump_step * 0.55;
+                const c = clumpCentre(ix, iz);
+                const cx = c[0];
+                const cz = c[1];
                 // Terrain gates once per tuft, not once per blade: all blades in a clump share
                 // the same slope/density regime, and the exact Y is still sampled per blade.
                 const ch = grid.at(cx, cz);
@@ -236,11 +408,14 @@ pub fn buildBladesCell(
                 const cny = grid.normalY(cx, cz);
                 if (cny < 0.70) continue;
                 if (grid.density(cx, cz) < -0.45) continue;
-                const clump_radius = 1.00 + 1.10 * rand01(ix, iz, 0xC104);
+                const clump_radius = CLUMP_RADIUS_MIN + (CLUMP_RADIUS_MAX - CLUMP_RADIUS_MIN) * rand01(ix, iz, 0xC104);
                 // Micro-height is sampled once per tuft: the 2.7M blade budget cannot afford four
                 // trig evaluations per blade, and blades within a 1-2 m tuft share the same bump.
                 const clump_micro = microdetail.height(cx, cz);
                 if (microdetail.pebbleMask(cx, cz) > 0.55) continue;
+                // Prop reject, once per tuft, at the tuft centre. The `ch` argument is the tuft's
+                // ground: a blade whose base is above a low rock's top is beside it, not inside it.
+                if (insideProp(blockers, cx, cz, ch)) continue;
                 // More tufts, fewer blades per tuft: spreads the 10x budget across the meadow so
                 // there are no large bald patches between clumps.
                 const count: usize = 143 + @as(usize, @intFromFloat(rand01(ix, iz, 0xC105) * 230.0));
@@ -254,6 +429,10 @@ pub fn buildBladesCell(
                     if (blocked(edits, px, pz)) continue;
                     const h = dcw.heightAt(px, pz) + clump_micro;
                     if (h < dcw.SEA_LEVEL + 0.35 or h > 66.0) continue;
+                    // Exact per-blade reject: a tuft straddling a rock has its centre outside the
+                    // footprint, so the tuft test above lets it through and its blades cross the
+                    // surface. One hash query per blade; the build is off-frame.
+                    if (insideProp(blockers, px, pz, h)) continue;
 
                     const flower = rand01(ix, iz, 0xC600 + @as(u32, @intCast(k))) < 0.04 and cny > 0.82;
                     const tint = rand01(ix, iz, 0xC800 + @as(u32, @intCast(k)));
@@ -296,6 +475,7 @@ pub fn buildBladesCell(
                 if (ch < dcw.SEA_LEVEL + 0.6 or ch > 64.0) continue;
                 if (grid.normalY(cx, cz) < 0.65) continue;
                 if (grid.density(cx, cz) < -0.4) continue;
+                if (insideProp(blockers, cx, cz, ch)) continue;
                 const count: usize = 26 + @as(usize, @intFromFloat(rand01(ix, iz, 0xB004) * 14.0));
                 var k: usize = 0;
                 while (k < count) : (k += 1) {
@@ -306,6 +486,7 @@ pub fn buildBladesCell(
                     if (blocked(edits, px, pz)) continue;
                     const h = dcw.heightAt(px, pz);
                     if (h < dcw.SEA_LEVEL + 0.35 or h > 66.0) continue;
+                    if (insideProp(blockers, px, pz, h)) continue; // exact per-blade reject
                     const tint = rand01(ix, iz, 0xB300 + @as(u32, @intCast(k)));
                     try out.append(alloc, .{
                         .pos = .{ px, h - 0.05, pz },
@@ -345,6 +526,7 @@ pub fn buildBladesCell(
                 if (ch < dcw.SEA_LEVEL + 0.5 or ch > 64.0) continue;
                 if (grid.normalY(cx, cz) < 0.68) continue;
                 if (grid.density(cx, cz) < -0.35) continue;
+                if (insideProp(blockers, cx, cz, ch)) continue;
                 const count: usize = 8 + @as(usize, @intFromFloat(rand01(ix, iz, 0xF004) * 9.0));
                 var k: usize = 0;
                 while (k < count) : (k += 1) {
@@ -355,6 +537,7 @@ pub fn buildBladesCell(
                     if (blocked(edits, px, pz)) continue;
                     const h = dcw.heightAt(px, pz);
                     if (h < dcw.SEA_LEVEL + 0.35 or h > 66.0) continue;
+                    if (insideProp(blockers, px, pz, h)) continue; // exact per-blade reject
                     const tint = rand01(ix, iz, 0xF300 + @as(u32, @intCast(k)));
                     try out.append(alloc, .{
                         .pos = .{ px, h - 0.05, pz },
@@ -370,6 +553,19 @@ pub fn buildBladesCell(
 
 }
 
+/// True when a partition carries blades. A cell is kept when any part of it is inside
+/// `ACTIVE_RADIUS`, not only its centre: the centre test left a ragged gap of up to half a cell
+/// diagonal inside the radius that the shader's fade could not hide (ADR 0045). The whole-patch
+/// build and the stream must agree on this set or their blade sums differ.
+pub fn cellHasBlades(cell_cx: i32, cell_cz: i32, center_x: f32, center_z: f32) bool {
+    const cell_x = (@as(f32, @floatFromInt(cell_cx)) + 0.5) * CELL_M;
+    const cell_z = (@as(f32, @floatFromInt(cell_cz)) + 0.5) * CELL_M;
+    const dx = cell_x - center_x;
+    const dz = cell_z - center_z;
+    const reach = ACTIVE_RADIUS + CELL_M * 0.5 * std.math.sqrt2;
+    return dx * dx + dz * dz <= reach * reach;
+}
+
 /// Full patch build: props plus every blade partition, concatenated in cell order. The startup
 /// path and the scatter tests use this; the running app streams the partitions instead.
 pub fn build(
@@ -381,6 +577,10 @@ pub fn build(
 ) !Scatter {
     var out = try buildProps(alloc, edits, min_x, min_z, size);
     errdefer out.deinit(alloc);
+    // One blocker index for the whole patch, built from the props that were just placed (never
+    // re-derived): every partition below tests the same prop footprints the renderer draws.
+    var blockers = try BlockerIndex.init(alloc, out.trees.items, out.bushes.items, out.rocks.items);
+    defer blockers.deinit(alloc);
     const center_x = min_x + size * 0.5;
     const center_z = min_z + size * 0.5;
     // Blades come from 32 m partitions, concatenated in cell order. Each partition builds its own
@@ -396,12 +596,8 @@ pub fn build(
             while (cx < cells) : (cx += 1) {
                 const wcx = base_cx + cx;
                 const wcz = base_cz + cz;
-                const cell_x = (@as(f32, @floatFromInt(wcx)) + 0.5) * CELL_M;
-                const cell_z = (@as(f32, @floatFromInt(wcz)) + 0.5) * CELL_M;
-                const dx = cell_x - center_x;
-                const dz = cell_z - center_z;
-                if (dx * dx + dz * dz > ACTIVE_RADIUS * ACTIVE_RADIUS) continue;
-                try buildBladesCell(alloc, edits, wcx, wcz, &out.blades);
+                if (!cellHasBlades(wcx, wcz, center_x, center_z)) continue;
+                try buildBladesCell(alloc, edits, wcx, wcz, &out.blades, &blockers);
             }
         }
     }
@@ -778,3 +974,161 @@ test "world-anchored scatter keeps overlapping foliage fixed" {
     try Props.checkBlades(a.blades.items, b.blades.items);
 }
 
+test "blocker footprint is the prop mesh's size, and only below its top" {
+    const alloc = std.testing.allocator;
+    const trees = [_]Prop{.{ .pos = .{ 10.0, 20.0, 10.0 }, .yaw = 0.0, .scale = 1.0, .tint = 0.5 }};
+    const bushes = [_]Prop{.{ .pos = .{ 30.0, 20.0, 10.0 }, .yaw = 0.0, .scale = 0.5, .tint = 0.5 }};
+    const rocks = [_]Prop{.{ .pos = .{ 50.0, 20.0, 10.0 }, .yaw = 0.0, .scale = 1.2, .tint = 0.5 }};
+    var index = try BlockerIndex.init(alloc, &trees, &bushes, &rocks);
+    defer index.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 3), index.count());
+
+    // Tree: the trunk silhouette (0.19 m), never the 3 m scatter spacing.
+    const tree_hit = index.anyWithin(10.0, 10.0, 21.0, 0.0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(BlockerKind.tree, tree_hit.kind);
+    try std.testing.expectApproxEqAbs(TREE_TRUNK_RADIUS, tree_hit.radius, 1e-6);
+    try std.testing.expect(index.anyWithin(10.0 + TREE_TRUNK_RADIUS + 0.02, 10.0, 21.0, 0.0) == null);
+    try std.testing.expect(index.anyWithin(10.0 + 2.0, 10.0, 21.0, 0.0) == null);
+    // A blade rooted above the trunk top cannot be inside it; `pad` widens the footprint.
+    try std.testing.expect(index.anyWithin(10.0, 10.0, 20.0 + TREE_TRUNK_TOP + 0.01, 0.0) == null);
+    try std.testing.expect(index.anyWithin(10.0 + 0.5, 10.0, 21.0, 0.5) != null);
+
+    // Bush and rock radii scale with the instance.
+    const bush_hit = index.anyWithin(30.0 + 0.2, 10.0, 20.1, 0.0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(BlockerKind.bush, bush_hit.kind);
+    try std.testing.expectApproxEqAbs(BUSH_RADIUS * 0.5, bush_hit.radius, 1e-6);
+    try std.testing.expect(index.anyWithin(30.0 + BUSH_RADIUS * 0.5 + 0.02, 10.0, 20.1, 0.0) == null);
+    try std.testing.expect(index.anyWithin(30.0, 10.0, 20.0 + BUSH_TOP * 0.5 + 0.01, 0.0) == null);
+
+    const rock_hit = index.anyWithin(50.0, 10.0, 20.4, 0.0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(BlockerKind.rock, rock_hit.kind);
+    try std.testing.expectApproxEqAbs(ROCK_RADIUS * 1.2, rock_hit.radius, 1e-6);
+    // A blade base above a low rock's top is beside it, not inside it.
+    try std.testing.expect(index.anyWithin(50.0, 10.0, 20.0 + ROCK_TOP * 1.2 + 0.01, 0.0) == null);
+}
+
+test "a blocker rejects the clump it covers and leaves its neighbour" {
+    const alloc = std.testing.allocator;
+    const cell: i32 = 4;
+    const lo: f32 = @as(f32, @floatFromInt(cell)) * CELL_M;
+
+    const H = struct {
+        fn key(b: Blade) u64 {
+            const x: u32 = @bitCast(b.pos[0]);
+            const z: u32 = @bitCast(b.pos[2]);
+            return (@as(u64, x) << 32) | @as(u64, z);
+        }
+
+        fn buildCell(alloc_: std.mem.Allocator, out: *std.ArrayList(Blade), blockers: ?*const BlockerIndex) !void {
+            try buildBladesCell(alloc_, &.{}, cell, cell, out, blockers);
+        }
+
+        /// Blades in `before` that `after` no longer has. Positions are bit-exact because the
+        /// builder is a pure function of the world cell, so set membership is exact.
+        fn countRemoved(alloc_: std.mem.Allocator, before: []const Blade, after: []const Blade) !usize {
+            var seen = std.AutoHashMap(u64, void).init(alloc_);
+            defer seen.deinit();
+            for (after) |b| try seen.put(key(b), {});
+            var n: usize = 0;
+            for (before) |b| {
+                if (!seen.contains(key(b))) n += 1;
+            }
+            return n;
+        }
+
+        /// How many blades `ref` loses when a zero-radius prop is planted exactly on (x, z). The
+        /// entry has a top far above the meadow, so only the distance test can reject: a hit means
+        /// a clump centre really is there. This is how the test finds a clump without duplicating
+        /// the placement rules it is meant to check.
+        fn probe(alloc_: std.mem.Allocator, ref: []const Blade, x: f32, z: f32) !usize {
+            const prop = [_]Prop{.{ .pos = .{ x, 1.0e4, z }, .yaw = 0.0, .scale = 0.0, .tint = 0.0 }};
+            var idx = try BlockerIndex.init(alloc_, &prop, &.{}, &.{});
+            defer idx.deinit(alloc_);
+            var out: std.ArrayList(Blade) = .empty;
+            defer out.deinit(alloc_);
+            try buildCell(alloc_, &out, &idx);
+            return countRemoved(alloc_, ref, out.items);
+        }
+    };
+
+    // Baseline: the cell with no props at all, i.e. the pre-index behaviour.
+    var base: std.ArrayList(Blade) = .empty;
+    defer base.deinit(alloc);
+    try H.buildCell(alloc, &base, null);
+    try std.testing.expect(base.items.len > 1000);
+
+    // Find a clump centre inside the cell (the terrain gates reject some lattice cells).
+    const first: i32 = @intFromFloat(@floor(lo / CLUMP_STEP));
+    var target: ?[2]f32 = null;
+    var tried: usize = 0;
+    outer: for (0..24) |ax| {
+        for (0..24) |az| {
+            const c = clumpCentre(first + @as(i32, @intCast(ax)), first + @as(i32, @intCast(az)));
+            if (c[0] < lo or c[0] >= lo + CELL_M or c[1] < lo or c[1] >= lo + CELL_M) continue;
+            tried += 1;
+            if (try H.probe(alloc, base.items, c[0], c[1]) >= 100) {
+                target = c;
+                break :outer;
+            }
+            if (tried >= 8) break :outer;
+        }
+    }
+    const t = target orelse return error.TestUnexpectedResult;
+    std.debug.print("scatter blocker: clump centre ({d:.2},{d:.2}) after {d} candidate(s)\n", .{ t[0], t[1], tried });
+
+    // A clump just outside the rock footprint: the first accepted candidate past its radius.
+    const rock_scale: f32 = 1.4; // a real boulder size (scatter emits 0.35..1.45)
+    const rock_r: f32 = ROCK_RADIUS * rock_scale;
+    var neighbour: ?[2]f32 = null;
+    tried = 0;
+    outer2: for (0..24) |ax| {
+        for (0..24) |az| {
+            const c = clumpCentre(first + @as(i32, @intCast(ax)), first + @as(i32, @intCast(az)));
+            const dx = c[0] - t[0];
+            const dz = c[1] - t[1];
+            const d2 = dx * dx + dz * dz;
+            if (d2 < (rock_r + 0.05) * (rock_r + 0.05) or d2 > 4.0) continue;
+            if (c[0] < lo or c[0] >= lo + CELL_M or c[1] < lo or c[1] >= lo + CELL_M) continue;
+            tried += 1;
+            if (try H.probe(alloc, base.items, c[0], c[1]) >= 100) {
+                neighbour = c;
+                break :outer2;
+            }
+            if (tried >= 8) break :outer2;
+        }
+    }
+    const n = neighbour orelse return error.TestUnexpectedResult;
+
+    // One synthetic boulder at the clump centre: the tuft there must be gone, the neighbour kept.
+    const ground = dcw.heightAt(t[0], t[1]);
+    const rock = [_]Prop{.{ .pos = .{ t[0], ground - 0.15, t[1] }, .yaw = 0.0, .scale = rock_scale, .tint = 0.5 }};
+    var blockers = try BlockerIndex.init(alloc, &.{}, &.{}, &rock);
+    defer blockers.deinit(alloc);
+    var shot: std.ArrayList(Blade) = .empty;
+    defer shot.deinit(alloc);
+    try H.buildCell(alloc, &shot, &blockers);
+
+    try std.testing.expect(shot.items.len < base.items.len);
+    // The clump under the boulder is rejected: no blade left where its centre was.
+    try std.testing.expectEqual(@as(usize, 0), try H.probe(alloc, shot.items, t[0], t[1]));
+    // A clump centre just outside the footprint still has its blades.
+    try std.testing.expect(try H.probe(alloc, shot.items, n[0], n[1]) >= 100);
+
+    // Only the tufts around the boulder moved: nothing beyond one clump radius of its edge is gone.
+    var seen = std.AutoHashMap(u64, void).init(alloc);
+    defer seen.deinit();
+    for (shot.items) |b| try seen.put(H.key(b), {});
+    const reach = rock_r + CLUMP_RADIUS_MAX;
+    var removed: usize = 0;
+    for (base.items) |b| {
+        if (seen.contains(H.key(b))) continue;
+        removed += 1;
+        const dx = b.pos[0] - t[0];
+        const dz = b.pos[2] - t[1];
+        try std.testing.expect(dx * dx + dz * dz <= reach * reach);
+    }
+    try std.testing.expect(removed >= 100);
+    std.debug.print("scatter blocker: {d} of {d} blades removed around ({d:.2},{d:.2}), neighbour ({d:.2},{d:.2}) kept\n", .{
+        removed, base.items.len, t[0], t[1], n[0], n[1],
+    });
+}

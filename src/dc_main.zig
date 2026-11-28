@@ -401,6 +401,9 @@ pub fn main(init: std.process.Init) !void {
     const blade_capacity: usize = 4_000_000;
     var stream = try blade_stream.Stream.init(alloc, blade_capacity);
     defer stream.deinit(alloc);
+    // The blocker index is built from the props that were just placed, once per patch (not per
+    // 32 m cell). Without it the stream still builds blades, it just cannot reject them.
+    try stream.setBlockers(alloc, scatter.trees.items, scatter.bushes.items, scatter.rocks.items);
     // The stream is mutated in place by begin/step/commit/takeJob; taking the pointer once here
     // keeps that explicit for the compiler's "never mutated" check.
     const stream_ptr = &stream;
@@ -825,7 +828,10 @@ pub fn main(init: std.process.Init) !void {
                 });
             }
             const job_t0 = nowNsIo(io);
-            const started = if (stream.job == null) try stream.startJobTimed(io, &blade_job, edits.items, job_t0) else false;
+            // A cell may only be dispatched once the pending patch's props (and so its blockers)
+            // exist: a cell built against the previous index would keep blades inside the rocks
+            // of the strip that just entered. The props build sets them later in this same frame.
+            const started = if (stream.job == null and props_ready) try stream.startJobTimed(io, &blade_job, edits.items, job_t0) else false;
             if (started) {
                 std.debug.print("blades: job started for cell ({d},{d}), dispatch {d} ns\n", .{
                     blade_job.cx, blade_job.cz, nowNsIo(io) - job_t0,
@@ -850,13 +856,17 @@ pub fn main(init: std.process.Init) !void {
                     @floatFromInt(PATCH * @as(i32, @intCast(CHUNK))),
                 );
                 props_ready = true;
-                std.debug.print("scatter props: {d} trees, {d} bushes, {d} rocks, {d} snow, {d} shore in {d:.1} ms (off the swap frame)\n", .{
+                // Blades must test the new patch's props. The index is rebuilt here, before any
+                // cell of this patch is dispatched: `startJob` is gated on `props_ready`.
+                try stream.setBlockers(alloc, scatter.trees.items, scatter.bushes.items, scatter.rocks.items);
+                std.debug.print("scatter props: {d} trees, {d} bushes, {d} rocks, {d} snow, {d} shore in {d:.1} ms (off the swap frame), {d} blockers\n", .{
                     scatter.trees.items.len,
                     scatter.bushes.items.len,
                     scatter.rocks.items.len,
                     scatter.snow.items.len,
                     scatter.shore.items.len,
                     @as(f64, @floatFromInt(nowNsIo(io) - pt)) / 1e6,
+                    stream.blockerCount(),
                 });
             }
 

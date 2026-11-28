@@ -15,6 +15,8 @@
 const std = @import("std");
 const scatter = @import("scatter.zig");
 const Blade = scatter.Blade;
+const BlockerIndex = scatter.BlockerIndex;
+const Edit = @import("dc_world.zig").Edit;
 
 pub const max_parts: usize = 128;
 
@@ -63,8 +65,8 @@ pub const Job = struct {
     failed: bool = false,
 };
 
-fn jobMain(job: *Job, edits: []const @import("dc_world.zig").Edit, cx: i32, cz: i32) void {
-    scatter.buildBladesCell(std.heap.page_allocator, edits, cx, cz, &job.blades) catch {
+fn jobMain(job: *Job, edits: []const Edit, cx: i32, cz: i32, blockers: ?*const BlockerIndex) void {
+    scatter.buildBladesCell(std.heap.page_allocator, edits, cx, cz, &job.blades, blockers) catch {
         job.failed = true;
     };
 }
@@ -92,6 +94,15 @@ pub const Stream = struct {
     /// Instances in the most recently landed job (for the log line).
     last_landed: usize = 0,
     timer_start_ns: i64 = 0,
+    /// Prop blockers for the patch whose cells are being built. Two slots: the props (and so this
+    /// index) are rebuilt on every patch swap, possibly while a worker job is still reading the
+    /// previous one. `startJob` refuses a second job, so the slot the in-flight job did not capture
+    /// is always free to rebuild into, and the job keeps a valid read-only pointer until it lands.
+    blockers: [2]BlockerIndex = .{ .{}, .{} },
+    blockers_live: [2]bool = .{ false, false },
+    blockers_active: usize = 0,
+    /// Slot the in-flight job captured; `setBlockers` must not free it.
+    job_blockers: usize = 0,
 
     pub fn init(alloc: std.mem.Allocator, capacity: usize) !Stream {
         var self = Stream{ .capacity = capacity };
@@ -105,6 +116,44 @@ pub const Stream = struct {
         for (self.parts.items) |*p| p.blades.deinit(alloc);
         self.parts.deinit(alloc);
         self.free.deinit(alloc);
+        // A worker that is still running reads the index it captured; leaving that one slot
+        // allocated during process shutdown is cheaper than a use-after-free on the way out.
+        for (&self.blockers, 0..) |*b, i| {
+            if (!self.blockers_live[i]) continue;
+            if (self.job != null and i == self.job_blockers) continue;
+            b.deinit(alloc);
+        }
+    }
+
+    /// Rebuild the prop blockers from a patch's scatter lists. Called once per props build, not per
+    /// cell: `buildProps` runs per 256 m patch and covers every cell whose centre can be inside
+    /// `ACTIVE_RADIUS` (the patch is 128 m from its centre, the blade reach is ~107 m), so a single
+    /// index answers every partition of the patch. It copies the footprints, so it does not borrow
+    /// the `Scatter` that is freed on swap.
+    pub fn setBlockers(
+        self: *Stream,
+        alloc: std.mem.Allocator,
+        trees: []const scatter.Prop,
+        bushes: []const scatter.Prop,
+        rocks: []const scatter.Prop,
+    ) !void {
+        // Never reuse the slot an in-flight worker is reading.
+        const slot: usize = if (self.job != null) 1 - self.job_blockers else 1 - self.blockers_active;
+        if (self.blockers_live[slot]) self.blockers[slot].deinit(alloc);
+        self.blockers[slot] = try BlockerIndex.init(alloc, trees, bushes, rocks);
+        self.blockers_live[slot] = true;
+        self.blockers_active = slot;
+    }
+
+    fn activeBlockers(self: *Stream) ?*const BlockerIndex {
+        if (!self.blockers_live[self.blockers_active]) return null;
+        return &self.blockers[self.blockers_active];
+    }
+
+    /// Prop footprints in the current index (log line); 0 when no props have been set.
+    pub fn blockerCount(self: *const Stream) usize {
+        if (!self.blockers_live[self.blockers_active]) return 0;
+        return self.blockers[self.blockers_active].count();
     }
 
     pub fn find(self: *Stream, cx: i32, cz: i32) ?*Part {
@@ -190,15 +239,8 @@ pub const Stream = struct {
             while (cx < cells) : (cx += 1) {
                 const wx = origin_cx + cx;
                 const wz = origin_cz + cz;
-                const cell_x = (@as(f32, @floatFromInt(wx)) + 0.5) * scatter.CELL_M;
-                const cell_z = (@as(f32, @floatFromInt(wz)) + 0.5) * scatter.CELL_M;
-                const dx = cell_x - center_x;
-                const dz = cell_z - center_z;
-                // Keep a cell when any part of it is inside the radius, not only its centre: the
-                // centre test left a ragged gap of up to half a cell diagonal (22.6 m) inside the
-                // radius, which the shader's fade then could not hide (ADR 0045).
-                const reach = scatter.ACTIVE_RADIUS + scatter.CELL_M * 0.5 * std.math.sqrt2;
-                if (dx * dx + dz * dz > reach * reach) continue;
+                // Same predicate as the whole-patch build, so the two blade sets stay identical.
+                if (!scatter.cellHasBlades(wx, wz, center_x, center_z)) continue;
                 if (self.find(wx, wz)) |p| {
                     p.wanted = true;
                 } else {
@@ -223,17 +265,21 @@ pub const Stream = struct {
 
     /// Start generating the next missing cell on the Io pool. Returns false when a job is already
     /// in flight or nothing is missing. `job` must outlive the wait in `takeJob`.
-    pub fn startJob(self: *Stream, io: std.Io, job: *Job, edits: []const @import("dc_world.zig").Edit) !bool {
+    pub fn startJob(self: *Stream, io: std.Io, job: *Job, edits: []const Edit) !bool {
         if (self.job != null) return false;
         const p = self.nextMissing() orelse return false;
         job.* = .{ .cx = p.cx, .cz = p.cz };
-        self.job = io.async(jobMain, .{ job, edits, p.cx, p.cz });
+        // Capture the pointer before dispatch: `setBlockers` may flip the active slot while this
+        // job runs, and the slot it flips away from is the one this job keeps.
+        const blockers = self.activeBlockers();
+        self.job_blockers = self.blockers_active;
+        self.job = io.async(jobMain, .{ job, edits, p.cx, p.cz, blockers });
         self.job_ptr = job;
         return true;
     }
 
     /// `startJob` plus the caller's monotonic timestamp, so `takeJob` can report the whole wait.
-    pub fn startJobTimed(self: *Stream, io: std.Io, job: *Job, edits: []const @import("dc_world.zig").Edit, now: i64) !bool {
+    pub fn startJobTimed(self: *Stream, io: std.Io, job: *Job, edits: []const Edit, now: i64) !bool {
         self.timer_start_ns = now;
         self.job_started_ns = now;
         self.last_wait_ms = 0;
@@ -285,7 +331,7 @@ pub const Stream = struct {
     pub fn step(
         self: *Stream,
         alloc: std.mem.Allocator,
-        edits: []const @import("dc_world.zig").Edit,
+        edits: []const Edit,
         budget: usize,
         uploads: *std.ArrayList(Upload),
     ) !bool {
@@ -293,7 +339,7 @@ pub const Stream = struct {
         for (self.parts.items) |*p| {
             if (built >= budget) break;
             if (!p.wanted or p.live or p.built) continue;
-            try scatter.buildBladesCell(alloc, edits, p.cx, p.cz, &p.blades);
+            try scatter.buildBladesCell(alloc, edits, p.cx, p.cz, &p.blades, self.activeBlockers());
             const need = self.allocSlot(p.blades.items.len) orelse blk: {
                 // Fragmented: compact the live ranges once, then try again.
                 try self.compact(alloc, uploads);
@@ -400,15 +446,15 @@ test "partition build is deterministic and world-anchored" {
     defer b.deinit(alloc);
 
     // The same world cell built from two patch centres that are both far away: identical.
-    try scatter.buildBladesCell(alloc, &.{}, 4, 4, &a);
-    try scatter.buildBladesCell(alloc, &.{}, 4, 4, &b);
+    try scatter.buildBladesCell(alloc, &.{}, 4, 4, &a, null);
+    try scatter.buildBladesCell(alloc, &.{}, 4, 4, &b, null);
     try expectSameBlades(a.items, b.items);
     try std.testing.expect(a.items.len > 0);
 
     // A different cell produces different instances.
     var c: std.ArrayList(Blade) = .empty;
     defer c.deinit(alloc);
-    try scatter.buildBladesCell(alloc, &.{}, 5, 4, &c);
+    try scatter.buildBladesCell(alloc, &.{}, 5, 4, &c, null);
     try std.testing.expect(c.items.len > 0);
     try std.testing.expect(c.items.len != a.items.len or c.items[0].pos[0] != a.items[0].pos[0]);
     std.debug.print("stream: partition determinism ok, {d} blades in cell (4,4)\n", .{a.items.len});
@@ -420,18 +466,73 @@ test "a worker-thread job produces the same blades as the serial build" {
     defer threaded.deinit();
     const io = threaded.io();
 
+    // Blockers on the path the worker takes: a trunk and a boulder inside cell (4,4), so the job
+    // exercises the read-only index that is shared with the main thread.
+    const trees = [_]scatter.Prop{
+        .{ .pos = .{ 140.7, 60.0, 139.2 }, .yaw = 0.4, .scale = 1.0, .tint = 0.5 },
+        .{ .pos = .{ 156.0, 59.4, 132.5 }, .yaw = 2.1, .scale = 1.25, .tint = 0.2 },
+    };
+    const rocks = [_]scatter.Prop{
+        .{ .pos = .{ 133.3, 60.2, 149.9 }, .yaw = 1.2, .scale = 0.9, .tint = 0.7 },
+    };
+    var blockers = try BlockerIndex.init(alloc, &trees, &.{}, &rocks);
+    defer blockers.deinit(alloc);
+
     var serial: std.ArrayList(Blade) = .empty;
     defer serial.deinit(alloc);
-    try scatter.buildBladesCell(alloc, &.{}, 4, 4, &serial);
+    try scatter.buildBladesCell(alloc, &.{}, 4, 4, &serial, &blockers);
 
     var job = Job{ .cx = 4, .cz = 4 };
-    const no_edits: []const @import("dc_world.zig").Edit = &.{};
-    var future = io.async(jobMain, .{ &job, no_edits, @as(i32, 4), @as(i32, 4) });
+    const no_edits: []const Edit = &.{};
+    var future = io.async(jobMain, .{ &job, no_edits, @as(i32, 4), @as(i32, 4), @as(?*const BlockerIndex, &blockers) });
     future.await(io);
     try std.testing.expect(!job.failed);
     defer job.blades.deinit(std.heap.page_allocator);
     try expectSameBlades(serial.items, job.blades.items);
-    std.debug.print("stream: worker job matches serial build ({d} blades)\n", .{serial.items.len});
+    std.debug.print("stream: worker job matches serial build with blockers ({d} blades)\n", .{serial.items.len});
+}
+
+test "stream builds cells against the blocker index it holds" {
+    std.debug.print("stream: blockers start\n", .{});
+    const alloc = std.testing.allocator;
+    var s = try Stream.init(alloc, 4_000_000);
+    defer s.deinit(alloc);
+
+    // One deliberately oversized boulder (6 m radius) at the cell centre: the reject has to be
+    // certain, not a plausible size, and a rock this wide covers enough of the clump lattice that
+    // dozens of tufts must go.
+    const rocks = [_]scatter.Prop{
+        .{ .pos = .{ 144.0, 60.0, 144.0 }, .yaw = 0.0, .scale = 12.0, .tint = 0.5 },
+    };
+    try s.setBlockers(alloc, &.{}, &.{}, &rocks);
+    try std.testing.expectEqual(@as(usize, 1), s.blockerCount());
+
+    var uploads: std.ArrayList(Upload) = .empty;
+    defer uploads.deinit(alloc);
+    s.begin(4, 4, 1, 144.0, 144.0);
+    var done = false;
+    while (!done) done = try s.step(alloc, &.{}, 1, &uploads);
+    _ = s.commit(alloc);
+    const part = s.find(4, 4) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(part.live);
+
+    // The streamed cell must equal a direct build with the same index, and be smaller than one
+    // with no props: that is what proves `step` handed the index down instead of building blind.
+    var idx = try BlockerIndex.init(alloc, &.{}, &.{}, &rocks);
+    defer idx.deinit(alloc);
+    var with_props: std.ArrayList(Blade) = .empty;
+    defer with_props.deinit(alloc);
+    try scatter.buildBladesCell(alloc, &.{}, 4, 4, &with_props, &idx);
+    var without: std.ArrayList(Blade) = .empty;
+    defer without.deinit(alloc);
+    try scatter.buildBladesCell(alloc, &.{}, 4, 4, &without, null);
+    try expectSameBlades(part.blades.items, with_props.items);
+    try std.testing.expect(with_props.items.len < without.items.len);
+
+    // A rebuild lands in the other slot, and the count follows the current index.
+    try s.setBlockers(alloc, &.{}, &.{}, &.{});
+    try std.testing.expectEqual(@as(usize, 0), s.blockerCount());
+    std.debug.print("stream: blockers ok, {d} -> {d} blades with props\n", .{ without.items.len, with_props.items.len });
 }
 
 test "stream assigns cells, reuses slots and commits the new patch" {

@@ -8,7 +8,8 @@ const gl = @import("gl");
 const Shader = @import("shader.zig").Shader;
 const Mat4 = @import("../math/mat4.zig").Mat4;
 const Vec3 = @import("../math/vec.zig").Vec3;
-const Prop = @import("../world/scatter.zig").Prop;
+const scatter = @import("../world/scatter.zig");
+const Prop = scatter.Prop;
 const ShadowRenderer = @import("shadow_renderer.zig").ShadowRenderer;
 const stb = @import("stb.zig");
 const rock_rough_png = @embedFile("../assets/textures/rock_rough.png");
@@ -83,9 +84,9 @@ fn buildTree(alloc: std.mem.Allocator, trunk_sides: usize, cone_sides: usize, co
 
     // Trunk: two rings, open ends. Its silhouette is small, so coarsening the trunk is the only
     // safe way to make a cheaper LOD without moving the canopy silhouette at a useful distance.
-    const trunk_h: f32 = 2.2;
-    const r0: f32 = 0.19;
-    const r1: f32 = 0.13;
+    const trunk_h: f32 = scatter.TREE_TRUNK_TOP;
+    const r0: f32 = scatter.TREE_TRUNK_RADIUS;
+    const r1: f32 = 0.13; // taper only; the footprint at the ground is r0
     var ring0: [24]u32 = undefined;
     var ring1: [24]u32 = undefined;
     for (0..trunk_sides) |i| {
@@ -160,8 +161,8 @@ fn buildRock(alloc: std.mem.Allocator) !MeshData {
     var grid: [3][12]u32 = undefined;
     for (0..rings) |ri| {
         const v = @as(f32, @floatFromInt(ri)) / @as(f32, @floatFromInt(rings - 1));
-        const y = (v - 0.5) * 0.9;
-        const rad = @sqrt(@max(0.0, 0.25 - (v - 0.5) * (v - 0.5) * 0.8));
+        const y = (v - 0.5) * 2.0 * scatter.ROCK_TOP;
+        const rad = scatter.ROCK_RADIUS * @sqrt(@max(0.0, 1.0 - 3.2 * (v - 0.5) * (v - 0.5)));
         for (0..segs) |si| {
             const a = @as(f32, @floatFromInt(si)) / @as(f32, @floatFromInt(segs)) * std.math.tau;
             const cx = @cos(a);
@@ -190,7 +191,7 @@ fn buildBush(alloc: std.mem.Allocator) !MeshData {
     for (0..rings) |ri| {
         const v = @as(f32, @floatFromInt(ri)) / @as(f32, @floatFromInt(rings - 1));
         const y = v * 0.85;
-        const rad = 0.30 + 0.30 * @sin(v * std.math.pi);
+        const rad = scatter.BUSH_RADIUS * 0.5 * (1.0 + @sin(v * std.math.pi));
         for (0..segs) |si| {
             const a = @as(f32, @floatFromInt(si)) / @as(f32, @floatFromInt(segs)) * std.math.tau;
             const cx = @cos(a);
@@ -210,7 +211,7 @@ fn buildBush(alloc: std.mem.Allocator) !MeshData {
         }
     }
     // A darker, slightly open crown so the bush silhouette is not a smooth boulder.
-    const top = try addVertex(&md, alloc, .{ 0.03, 0.92, -0.02 }, .{ 0, 1, 0 }, .{ 0.075, 0.16, 0.04 }, 0.0);
+    const top = try addVertex(&md, alloc, .{ 0.03, scatter.BUSH_TOP, -0.02 }, .{ 0, 1, 0 }, .{ 0.075, 0.16, 0.04 }, 0.0);
     for (0..segs) |si| {
         try addTri(&md, alloc, grid[rings - 1][si], top, grid[rings - 1][(si + 1) % segs]);
     }
