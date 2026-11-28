@@ -557,8 +557,8 @@ const fragment_src: [:0]const u8 =
     \\    if (u_moss_on > 0.5) {
     \\        float age = hash21(floor(v_world.xz * 0.35));
     \\        float patch = hash21(floor(v_world.xz * 1.7) + 19.0);
-    \\        float up = clamp(n.y * 1.25 - 0.25, 0.0, 1.0);
-    \\        moss_mask = clamp((0.25 + 0.75 * age) * up * smoothstep(0.20, 0.70, patch * 0.55 + 0.35), 0.0, 1.0);
+    \\        float up = clamp(n.y * 1.55 - 0.30, 0.0, 1.0);
+    \\        moss_mask = clamp((0.45 + 0.55 * age) * up * smoothstep(0.10, 0.55, patch * 0.55 + 0.35), 0.0, 1.0);
     \\        moss_w = abs(n);
     \\        moss_w /= (moss_w.x + moss_w.y + moss_w.z + 1e-4);
     \\        vec3 mn = normalize(texture(u_moss_n, v_world.xz * 0.45).xyz * 2.0 - 1.0);
@@ -584,7 +584,7 @@ const fragment_src: [:0]const u8 =
     \\        vec3 m1 = mossTri(u_moss_a1, mp, moss_w);
     \\        vec3 m2 = mossTri(u_moss_a2, mp, moss_w);
     \\        vec3 moss_alb = mix(mix(m0, m1, fract(sel * 3.7)), m2, fract(sel * 11.3));
-    \\        albedo = mix(albedo, moss_alb * 0.92, moss_mask * 0.92);
+    \\        albedo = mix(albedo, moss_alb * 0.95, moss_mask * 0.97);
     \\        // The AO map is the cheap self-shadowing: crevices between clumps darken the ambient
     \\        // term where the moss sits, which reads as the fuzz occluding itself.
     \\        float mao = texture(u_moss_ao, mp.xz).r;
