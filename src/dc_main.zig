@@ -484,7 +484,7 @@ pub fn main(init: std.process.Init) !void {
     // ADR 0051: an imported, UV-mapped rock replaces the procedural scatter rock.
     if (init.environ_map.get("VOXEL_ROCK_GLB")) |path| {
         if (path.len > 0) {
-            const tris = props.replaceRockMeshFromGlb(alloc, io, path, 1.2, 2.2) catch |err| blk: {
+            const tris = props.replaceRockMeshFromGlb(alloc, io, path, 0.6, 2.2) catch |err| blk: {
                 std.debug.print("rock glb: failed to load {s} ({s}); procedural rock kept\n", .{ path, @errorName(err) });
                 break :blk 0;
             };

@@ -1060,9 +1060,9 @@ pub const PropRenderer = struct {
     /// Imported near-rocks. The full-resolution Poly Haven rock is 3,304 triangles, so the budget is
     /// a distance rule rather than "the nearest N": 96 of them is ~317k triangles, which the props
     /// pass only pays for in the ring that is close enough to tell the difference (ADR 0052).
-    pub const HERO_ROCKS: usize = 96;
+    pub const HERO_ROCKS: usize = 34;
     /// Metres. Rocks beyond this keep the procedural mesh regardless of how many slots are free.
-    pub const HERO_DISTANCE: f32 = 32.0;
+    pub const HERO_DISTANCE: f32 = 22.0;
 
     /// Promotes the HERO_ROCKS scatter rocks nearest the eye (and in front of it) to the imported
     /// mesh and leaves every other rock on the procedural path, reusing the rock instance buffer
@@ -1104,7 +1104,14 @@ pub const PropRenderer = struct {
             const r = rocks[ri];
             // tint 0.4444 is the vertex shader's neutral (0.80 + 0.45 * tint == 1.0), so the sampled
             // albedo is not tinted twice; scale 1 because the mesh is already scaled.
-            hero[k] = .{ .pos = r.pos, .yaw = r.yaw, .scale = 1.0, .tint = 0.4444 };
+            // Variation that breaks the "one stamp repeated" look: a hash of the rock's world
+            // position drives a per-instance size (0.55-1.45x) and a yaw offset, so two rocks of the
+            // same asset never read as copies.
+            const hj = @sin(r.pos[0] * 12.9898 + r.pos[2] * 78.233) * 43758.5453;
+            const h01 = hj - @floor(hj);
+            const h2 = @sin(r.pos[0] * 39.3467 + r.pos[2] * 11.135) * 24634.6345;
+            const yaw_jitter = (h2 - @floor(h2)) * std.math.tau;
+            hero[k] = .{ .pos = r.pos, .yaw = r.yaw + yaw_jitter, .scale = 0.55 + 0.90 * h01, .tint = 0.4444 };
         }
         gl.BindBuffer(gl.ARRAY_BUFFER, self.hero_instances);
         gl.BufferData(gl.ARRAY_BUFFER, @intCast(n * @sizeOf(Prop)), &hero, gl.STATIC_DRAW);
