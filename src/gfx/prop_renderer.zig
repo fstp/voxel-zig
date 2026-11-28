@@ -718,6 +718,14 @@ pub const PropRenderer = struct {
     /// Packed ARM map of the hero GLB on texture unit 8. Roughness in G; only sampled when
     /// u_arm_on is set, so every other draw stays on the old shading path.
     arm_tex: u32 = 0,
+    /// Moss layer (ADR 0058): three user-supplied albedo sets, their AO maps, and one shared normal
+    /// map. Loaded here so the blend can pick a set per rock from a world-position hash.
+    moss_albedo: [3]u32 = .{ 0, 0, 0 },
+    moss_ao: [3]u32 = .{ 0, 0, 0 },
+    moss_nrm: u32 = 0,
+    moss_sizes: [3][2]u32 = .{ .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 } },
+    moss_ao_sizes: [3][2]u32 = .{ .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 } },
+    moss_nrm_size: [2]u32 = .{ 0, 0 },
     /// Verification aid: VOXEL_HERO_NORMAL=0 renders the same rock with the normal map off, so a
     /// screenshot pair isolates the tangent-space relief from the albedo and the geometry.
     hero_use_normal: bool = true,
@@ -757,6 +765,24 @@ pub const PropRenderer = struct {
         errdefer depth_shader.deinit();
         var self = PropRenderer{ .shader = shader, .depth_shader = depth_shader };
         errdefer self.deinit(alloc);
+
+        // Moss maps (ADR 0058). Missing files are not fatal: the rock keeps its Poly Haven
+        // material and the log says why, rather than silently rendering bare stone forever.
+        const moss_paths = [_][:0]const u8{ "assets/moss/moss0.jpg", "assets/moss/moss1.jpg", "assets/moss/moss2.jpg" };
+        const moss_ao_paths = [_][:0]const u8{ "assets/moss/moss0_ao.png", "assets/moss/moss1_ao.png", "assets/moss/moss2_ao.png" };
+        var moss_loaded: usize = 0;
+        for (0..3) |i| {
+            self.moss_albedo[i] = uploadFileTexture(gl.SRGB8_ALPHA8, moss_paths[i], &self.moss_sizes[i]) catch 0;
+            self.moss_ao[i] = uploadFileTexture(gl.RGBA8, moss_ao_paths[i], &self.moss_ao_sizes[i]) catch 0;
+            if (self.moss_albedo[i] != 0) moss_loaded += 1;
+        }
+        self.moss_nrm = uploadFileTexture(gl.RGBA8, "assets/moss/moss1_n.png", &self.moss_nrm_size) catch 0;
+        std.debug.print("moss: {d}/3 albedo sets loaded, normal {s}, ao {s}, {d}x{d}\n", .{
+            moss_loaded,
+            if (self.moss_nrm != 0) "yes" else "no",
+            if (self.moss_ao[1] != 0) "yes" else "no",
+            self.moss_sizes[0][0], self.moss_sizes[0][1],
+        });
 
         const lods = [_]struct { trunk_sides: usize, cone_sides: usize, cones: usize }{
             .{ .trunk_sides = 12, .cone_sides = 12, .cones = 5 },
@@ -1816,6 +1842,28 @@ fn encodedImageMeanLinear(bytes: []const u8) ?[3]f32 {
 
 /// Decodes one encoded image (JPEG/PNG) with stb and uploads it with mipmaps. `internal` is
 /// SRGB8_ALPHA8 for colour data and RGBA8 for anything that is not a colour (normal maps).
+/// Load a texture straight from a file path (`stbi_load` wants a C string, same call the HUD font
+/// loader uses). Kept separate from `uploadEncodedTexture` because the moss maps live on disk
+/// rather than inside a GLB.
+fn uploadFileTexture(comptime internal: gl.int, path: [:0]const u8, size_out: *[2]u32) !u32 {
+    var w: c_int = 0;
+    var h: c_int = 0;
+    var channels: c_int = 0;
+    const pixels = stb.stbi_load(path.ptr, &w, &h, &channels, 4) orelse return error.TextureDecode;
+    defer stb.stbi_image_free(pixels);
+    var tex: u32 = 0;
+    gl.GenTextures(1, @ptrCast(&tex));
+    gl.BindTexture(gl.TEXTURE_2D, tex);
+    gl.TexImage2D(gl.TEXTURE_2D, 0, internal, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+    gl.GenerateMipmap(gl.TEXTURE_2D);
+    size_out.* = .{ @intCast(w), @intCast(h) };
+    return tex;
+}
+
 fn uploadEncodedTexture(bytes: []const u8, comptime internal: gl.int, size_out: *[2]u32) !u32 {
     var w: c_int = 0;
     var h: c_int = 0;
