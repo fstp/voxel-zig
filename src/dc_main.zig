@@ -496,6 +496,14 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     props.lod_focal = foliage_anim.focalPixels(@floatFromInt(window.height), camera.fov_y_deg);
+    // ADR 0050: triplanar rock detail normals. On by default; VOXEL_ROCK_NORMAL=0 restores the
+    // smooth-shaded look, VOXEL_ROCK_NORMAL_STRENGTH tunes it.
+    if (init.environ_map.get("VOXEL_ROCK_NORMAL")) |raw| {
+        if (raw.len > 0 and raw[0] == '0') props.rock_nrm_on = false;
+    }
+    if (init.environ_map.get("VOXEL_ROCK_NORMAL_STRENGTH")) |raw| {
+        props.rock_nrm_strength = std.fmt.parseFloat(f32, std.mem.trim(u8, raw, " \t")) catch props.rock_nrm_strength;
+    }
     // ADR 0047: verification aid for the LOD transition error. Prints the nearest trees with the
     // projected pixel size the LOD chooser uses, so a pose can be placed exactly at a switch.
     if (init.environ_map.get("VOXEL_TREE_DEBUG")) |raw| {

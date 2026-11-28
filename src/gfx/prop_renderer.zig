@@ -4,6 +4,12 @@
 
 const std = @import("std");
 const glb = @import("glb.zig");
+
+/// Tiling rock detail normal, ambientCG Rock030 (CC0, no attribution), downscaled to 512 and
+/// re-encoded so the binary carries 176 KB instead of 2.5 MB. ADR 0050.
+const rock_nrm_jpeg = @embedFile("rock030_nrm_512.jpg");
+var size_tmp: [2]u32 = .{ 0, 0 };
+
 const gl = @import("gl");
 const Shader = @import("shader.zig").Shader;
 const Mat4 = @import("../math/mat4.zig").Mat4;
@@ -366,6 +372,9 @@ const fragment_src: [:0]const u8 =
     \\uniform sampler2D u_rock_tex1;
     \\uniform sampler2D u_rock_tex2;
     \\uniform float u_rock_tex_enabled;
+    \\uniform sampler2D u_rock_nrm;      // tiling CC0 rock normal map (ambientCG Rock030)
+    \\uniform float u_rock_nrm_on;
+    \\uniform float u_rock_nrm_strength;
     \\uniform sampler2D u_albedo_tex;
     \\uniform sampler2D u_normal_tex;
     \\uniform float u_albedo_on;
@@ -393,6 +402,22 @@ const fragment_src: [:0]const u8 =
     \\    vec3 mixed = mix(b, a, 0.35 + 0.35 * lichen);
     \\    mixed = mix(mixed, c, 0.25 + 0.25 * (1.0 - lichen));
     \\    return mixed * (0.80 + 0.25 * fract(sin(dot(world.xz, vec2(4.1, 7.7))) * 43758.5453));
+    \\}
+    \\// Triplanar detail normal from a tiling map, world-space, no UVs and no tangents. Each of the
+    \\// three projections contributes its tangent-space normal mapped back into world space, weighted
+    \\// by how much the base normal faces that axis. Cheap approximation to whiteout blending, which
+    \\// is what the scatter can afford at 6k instances (ADR 0050).
+    \\vec3 triplanarNormal(vec3 world, vec3 n, float scale, float strength) {
+    \\    vec3 an = abs(normalize(n));
+    \\    vec3 w = an / max(an.x + an.y + an.z, 1e-4);
+    \\    vec3 nx = texture(u_rock_nrm, world.zy * scale).xyz * 2.0 - 1.0;
+    \\    vec3 ny = texture(u_rock_nrm, world.xz * scale).xyz * 2.0 - 1.0;
+    \\    vec3 nz = texture(u_rock_nrm, world.xy * scale).xyz * 2.0 - 1.0;
+    \\    vec3 wx = vec3(nx.z, nx.y, nx.x);
+    \\    vec3 wy = vec3(ny.x, ny.z, ny.y);
+    \\    vec3 wz = vec3(nz.x, nz.y, nz.z);
+    \\    vec3 perturbed = wx * w.x + wy * w.y + wz * w.z;
+    \\    return normalize(n + perturbed * strength);
     \\}
     \\float shadowCascade(mat4 lvp, sampler2D map, vec3 world, vec3 n) {
     \\    vec4 lp = lvp * vec4(world + n * 0.10, 1.0);
@@ -464,6 +489,9 @@ const fragment_src: [:0]const u8 =
     \\    if (u_rock_tex_enabled > 0.5) {
     \\        albedo = mix(albedo, rockTexture(v_world, n, v_world - u_eye), 0.80);
     \\    }
+    \\    // Detail normals: rocks get the tiling map triplanar; trees keep smooth canopies for now
+    \\    // (bark and leaves want different scales, see 15.0's follow-up).
+    \\    if (u_rock_nrm_on > 0.5) n = triplanarNormal(v_world, n, 2.2, u_rock_nrm_strength);
     \\    // The GLB albedo is sRGB data in an SRGB8_ALPHA8 texture, so the sampler returns linear
     \\    // values and multiplying the (white) vertex colour keeps the linear pipeline intact.
     \\    if (u_albedo_on > 0.5) albedo = v_col * texture(u_albedo_tex, v_uv).rgb;
@@ -595,6 +623,11 @@ pub const PropRenderer = struct {
     shore_instances: u32 = 0,
     shore_count: usize = 0,
     rock_tex: [3]u32 = .{ 0, 0, 0 },
+    /// Tiling rock detail normal (CC0 ambientCG Rock030), sampled triplanar from world space on
+    /// unit 7 for every rock. ADR 0050.
+    rock_nrm_tex: u32 = 0,
+    rock_nrm_on: bool = true,
+    rock_nrm_strength: f32 = 0.85,
     /// Imported hero prop (VOXEL_HERO_GLB): albedo on texture unit 3, tangent normal on unit 4.
     hero_mesh: Mesh = .{},
     hero_instances: u32 = 0,
@@ -691,6 +724,13 @@ pub const PropRenderer = struct {
             gl.GenerateMipmap(gl.TEXTURE_2D);
         }
         gl.BindTexture(gl.TEXTURE_2D, 0);
+        self.rock_nrm_tex = uploadEncodedTexture(rock_nrm_jpeg, gl.RGBA8, &size_tmp) catch 0;
+        std.debug.print("rock detail normal: tex {d} ({d}x{d})\n", .{ self.rock_nrm_tex, size_tmp[0], size_tmp[1] });
+        if (self.rock_nrm_tex != 0) {
+            gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+            gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+        }
+
 
         return self;
     }
@@ -1360,8 +1400,20 @@ pub const PropRenderer = struct {
                 gl.BindTexture(gl.TEXTURE_2D, self.rock_tex[i]);
             }
             self.shader.setFloat("u_rock_tex_enabled", 1.0);
+            // Detail normals only where the rock albedo is on: the same triplanar projection, so
+            // the bump follows the same surface features the colour does (ADR 0050).
+            if (self.rock_nrm_on and self.rock_nrm_tex != 0) {
+                self.shader.setInt("u_rock_nrm", 7);
+                gl.ActiveTexture(gl.TEXTURE7);
+                gl.BindTexture(gl.TEXTURE_2D, self.rock_nrm_tex);
+                self.shader.setFloat("u_rock_nrm_on", 1.0);
+                self.shader.setFloat("u_rock_nrm_strength", self.rock_nrm_strength);
+            } else {
+                self.shader.setFloat("u_rock_nrm_on", 0.0);
+            }
         } else {
             self.shader.setFloat("u_rock_tex_enabled", 0.0);
+            self.shader.setFloat("u_rock_nrm_on", 0.0);
         }
         gl.BindVertexArray(mesh.vao);
         gl.BindBuffer(gl.ARRAY_BUFFER, instance_vbo);
@@ -1407,6 +1459,7 @@ pub const PropRenderer = struct {
         // Imported albedo/normal sampling is opt-in per draw; every other draw starts clean.
         self.shader.setFloat("u_albedo_on", 0.0);
         self.shader.setFloat("u_normal_on", 0.0);
+        self.shader.setFloat("u_rock_nrm_on", 0.0);
     }
 
     fn drawLod(self: *PropRenderer, lod: usize, props: []const Prop, time: f32) void {
