@@ -11,6 +11,10 @@ const Vertex = @import("../world/dc_world.zig").Vertex;
 const ShadowRenderer = @import("shadow_renderer.zig").ShadowRenderer;
 const stb = @import("stb.zig");
 
+/// Resident patch slots. `VOXEL_RING=1` keeps a 3x3 ring of these alive; the legacy single-patch
+/// path uses slots 0 and 1 as its two mesh sides.
+pub const RING_SLOTS: usize = 9;
+
 const ground_jpg = @embedFile("../assets/textures/ground_grass.jpg");
 const ground_patch_jpg = @embedFile("../assets/textures/ground_patch.jpg");
 const ground_moss_jpg = @embedFile("../assets/textures/ground_moss.jpg");
@@ -530,17 +534,23 @@ pub const DcRenderer = struct {
     depth_shader: Shader,
     /// Two mesh sides (ADR 0042): the pending patch is uploaded into the back side across the
     /// suspension frames, and the swap only flips which side is drawn.
-    vao: [2]gl.uint = .{ 0, 0 },
-    vbo: [2]gl.uint = .{ 0, 0 },
-    ebo: [2]gl.uint = .{ 0, 0 },
-    cap_v: [2]usize = .{ 0, 0 },
-    cap_i: [2]usize = .{ 0, 0 },
-    counts: [2]usize = .{ 0, 0 },
+    ///
+    /// The 3x3 ring (task 15.36) reuses the same arrays as nine independent slots, each holding a
+    /// resident patch. Only one of the two schemes is active per run: `VOXEL_RING=1` uses slots
+    /// 0..8 and never touches `front`/`back`; the legacy single-patch path uses slots 0 and 1.
+    vao: [RING_SLOTS]gl.uint = @splat(0),
+    vbo: [RING_SLOTS]gl.uint = @splat(0),
+    ebo: [RING_SLOTS]gl.uint = @splat(0),
+    cap_v: [RING_SLOTS]usize = @splat(0),
+    cap_i: [RING_SLOTS]usize = @splat(0),
+    counts: [RING_SLOTS]usize = @splat(0),
     front: usize = 0,
-    ao_tex: u32 = 0,
-    ao_min_x: f32 = 0,
-    ao_min_z: f32 = 0,
-    ao_size: f32 = 256,
+    /// One 64x64 heightfield-AO map per slot, with the patch origin it covers. A ring slot drawn
+    /// with another patch's AO map is lit by a bake from up to 512 m away.
+    ao_tex: [RING_SLOTS]u32 = @splat(0),
+    ao_min_x: [RING_SLOTS]f32 = @splat(0),
+    ao_min_z: [RING_SLOTS]f32 = @splat(0),
+    ao_size: [RING_SLOTS]f32 = @splat(256),
     ao_enabled: bool = true,
     /// Far-field meadow stamp (ADR 0039).
     stamp_on: bool = false,
@@ -566,14 +576,16 @@ pub const DcRenderer = struct {
         errdefer shader.deinit();
         var depth_shader = try Shader.init(depth_vertex_src, depth_fragment_src);
         errdefer depth_shader.deinit();
-        var ao_tex: u32 = 0;
-        gl.GenTextures(1, @ptrCast(&ao_tex));
-        gl.BindTexture(gl.TEXTURE_2D, ao_tex);
-        gl.TexImage2D(gl.TEXTURE_2D, 0, gl.R8, 64, 64, 0, gl.RED, gl.UNSIGNED_BYTE, null);
-        gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        var ao_tex: [RING_SLOTS]u32 = @splat(0);
+        for (0..RING_SLOTS) |i| {
+            gl.GenTextures(1, @ptrCast(&ao_tex[i]));
+            gl.BindTexture(gl.TEXTURE_2D, ao_tex[i]);
+            gl.TexImage2D(gl.TEXTURE_2D, 0, gl.R8, 64, 64, 0, gl.RED, gl.UNSIGNED_BYTE, null);
+            gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        }
         gl.BindTexture(gl.TEXTURE_2D, 0);
 
         // Three small ground photos, embedded so the binary still runs from any working
@@ -663,14 +675,14 @@ pub const DcRenderer = struct {
     }
 
     pub fn deinit(self: *DcRenderer) void {
-        for (0..2) |i| {
+        for (0..RING_SLOTS) |i| {
             if (self.vao[i] != 0) {
                 gl.DeleteVertexArrays(1, @ptrCast(&self.vao[i]));
                 gl.DeleteBuffers(1, @ptrCast(&self.vbo[i]));
                 gl.DeleteBuffers(1, @ptrCast(&self.ebo[i]));
             }
+            if (self.ao_tex[i] != 0) gl.DeleteTextures(1, @ptrCast(&self.ao_tex[i]));
         }
-        if (self.ao_tex != 0) gl.DeleteTextures(1, @ptrCast(&self.ao_tex));
         for (0..3) |i| {
             if (self.ground_tex[i] != 0) gl.DeleteTextures(1, @ptrCast(&self.ground_tex[i]));
             if (self.snow_tex[i] != 0) gl.DeleteTextures(1, @ptrCast(&self.snow_tex[i]));
@@ -681,13 +693,13 @@ pub const DcRenderer = struct {
         self.shader.deinit();
     }
 
-    /// Uploads the 64x64 heightfield AO map and the patch origin it covers.
-    pub fn uploadAo(self: *DcRenderer, data: []const u8, min_x: f32, min_z: f32, size: f32) void {
-        if (data.len != 64 * 64) return;
-        self.ao_min_x = min_x;
-        self.ao_min_z = min_z;
-        self.ao_size = size;
-        gl.BindTexture(gl.TEXTURE_2D, self.ao_tex);
+    /// Uploads the 64x64 heightfield AO map for one slot and the patch origin it covers.
+    pub fn uploadAo(self: *DcRenderer, slot: usize, data: []const u8, min_x: f32, min_z: f32, size: f32) void {
+        if (data.len != 64 * 64 or slot >= RING_SLOTS) return;
+        self.ao_min_x[slot] = min_x;
+        self.ao_min_z[slot] = min_z;
+        self.ao_size[slot] = size;
+        gl.BindTexture(gl.TEXTURE_2D, self.ao_tex[slot]);
         gl.TexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 64, 64, gl.RED, gl.UNSIGNED_BYTE, data.ptr);
         gl.BindTexture(gl.TEXTURE_2D, 0);
     }
@@ -808,7 +820,7 @@ pub const DcRenderer = struct {
 
     /// Draws the terrain. The app owns clear/viewport; this owns the depth/blend/cull state the
     /// HUD leaves behind and the fog uniforms.
-    pub fn draw(
+    pub fn drawBegin(
         self: *DcRenderer,
         view_projection: Mat4,
         eye: Vec3,
@@ -828,9 +840,8 @@ pub const DcRenderer = struct {
         snow_line: f32,
         mud_band: f32,
         shadow: *ShadowRenderer,
-        index_count: usize,
     ) void {
-        // Drain any errors raised earlier in the frame so the check below reports THIS draw.
+        // Drain any errors raised earlier in the frame so the check in drawSlot reports THIS draw.
         if (self.gl_check > 0) {
             while (gl.GetError() != 0) {}
         }
@@ -851,12 +862,6 @@ pub const DcRenderer = struct {
             self.shader.setVec3(name, .{ sh[i].x, sh[i].y, sh[i].z });
         }
         shadow.setUniforms(&self.shader);
-        self.shader.setInt("u_ao_tex", 3);
-        self.shader.setFloat2("u_ao_origin", .{ self.ao_min_x, self.ao_min_z });
-        self.shader.setFloat("u_ao_size", self.ao_size);
-        self.shader.setFloat("u_ao_enabled", if (self.ao_enabled) 1.0 else 0.0);
-        gl.ActiveTexture(gl.TEXTURE3);
-        gl.BindTexture(gl.TEXTURE_2D, self.ao_tex);
         const tex_names: [12][:0]const u8 = .{
             "u_ground_tex0", "u_ground_tex1", "u_ground_tex2",
             "u_snow_tex0",   "u_snow_tex1",   "u_snow_tex2",
@@ -905,12 +910,108 @@ pub const DcRenderer = struct {
         self.shader.setFloat("u_sea_level", sea_level);
         self.shader.setFloat("u_snow_line", snow_line);
         self.shader.setFloat("u_mud_band", mud_band);
-        gl.BindVertexArray(self.vao[self.front]);
+    }
+
+    /// Draws one resident patch from its slot, with that patch's own AO bake. The shader state was
+    /// set by `drawBegin`, so this is a texture bind, an origin uniform pair and one DrawElements.
+    pub fn drawSlot(self: *DcRenderer, slot: usize, index_count: usize) void {
+        if (slot >= RING_SLOTS or self.vao[slot] == 0 or index_count == 0) return;
+        self.shader.setInt("u_ao_tex", 3);
+        self.shader.setFloat2("u_ao_origin", .{ self.ao_min_x[slot], self.ao_min_z[slot] });
+        self.shader.setFloat("u_ao_size", self.ao_size[slot]);
+        self.shader.setFloat("u_ao_enabled", if (self.ao_enabled) 1.0 else 0.0);
+        gl.ActiveTexture(gl.TEXTURE3);
+        gl.BindTexture(gl.TEXTURE_2D, self.ao_tex[slot]);
+        gl.BindVertexArray(self.vao[slot]);
         gl.DrawElements(gl.TRIANGLES, @intCast(index_count), gl.UNSIGNED_INT, 0);
         if (self.gl_check > 0) {
             self.gl_check -= 1;
             const err = gl.GetError();
             if (err != 0) std.debug.print("GL error 0x{x} after the terrain draw\n", .{err});
         }
+    }
+
+    /// Legacy single-patch draw: set the shared state, then draw the front slot.
+    pub fn draw(
+        self: *DcRenderer,
+        view_projection: Mat4,
+        eye: Vec3,
+        sun_dir: Vec3,
+        sun_colour: Vec3,
+        ambient_ground: Vec3,
+        sh: [9]Vec3,
+        fog_colour: Vec3,
+        fog_sun: Vec3,
+        fog_density: f32,
+        fog_height: f32,
+        fog_base: f32,
+        atmosphere: bool,
+        detail: f32,
+        surfaces: f32,
+        sea_level: f32,
+        snow_line: f32,
+        mud_band: f32,
+        shadow: *ShadowRenderer,
+        index_count: usize,
+    ) void {
+        self.drawBegin(view_projection, eye, sun_dir, sun_colour, ambient_ground, sh, fog_colour, fog_sun, fog_density, fog_height, fog_base, atmosphere, detail, surfaces, sea_level, snow_line, mud_band, shadow);
+        self.drawSlot(self.front, index_count);
+    }
+
+    /// True when this slot can hold the given mesh without reallocating.
+    pub fn slotFits(self: *const DcRenderer, slot: usize, vert_count: usize, idx_count: usize) bool {
+        if (slot >= RING_SLOTS) return false;
+        return self.cap_v[slot] >= vert_count * @sizeOf(Vertex) and self.cap_i[slot] >= idx_count * @sizeOf(u32);
+    }
+
+    /// Prepare a ring slot for a sliced upload and remember its index count.
+    pub fn beginSlotUpload(self: *DcRenderer, slot: usize, vert_count: usize, idx_count: usize) void {
+        if (slot >= RING_SLOTS) return;
+        self.ensureSide(slot, vert_count * @sizeOf(Vertex), idx_count * @sizeOf(u32));
+        self.bindAttributes(slot);
+        self.counts[slot] = idx_count;
+    }
+
+    /// Copy one slice of a ring patch's mesh into its slot.
+    pub fn uploadSlotSlice(self: *DcRenderer, slot: usize, verts: []const Vertex, idx: []const u32, v_from: usize, v_to: usize, i_from: usize, i_to: usize) void {
+        if (slot >= RING_SLOTS) return;
+        gl.BindBuffer(gl.ARRAY_BUFFER, self.vbo[slot]);
+        if (v_to > v_from) {
+            gl.BufferSubData(
+                gl.ARRAY_BUFFER,
+                @intCast(v_from * @sizeOf(Vertex)),
+                @intCast((v_to - v_from) * @sizeOf(Vertex)),
+                @as([*]const u8, @ptrCast(verts.ptr)) + v_from * @sizeOf(Vertex),
+            );
+        }
+        gl.BindBuffer(gl.ELEMENT_ARRAY_BUFFER, self.ebo[slot]);
+        if (i_to > i_from) {
+            gl.BufferSubData(
+                gl.ELEMENT_ARRAY_BUFFER,
+                @intCast(i_from * @sizeOf(u32)),
+                @intCast((i_to - i_from) * @sizeOf(u32)),
+                @as([*]const u8, @ptrCast(idx.ptr)) + i_from * @sizeOf(u32),
+            );
+        }
+    }
+
+    pub fn setSlotCount(self: *DcRenderer, slot: usize, n: usize) void {
+        if (slot < RING_SLOTS) self.counts[slot] = n;
+    }
+
+    pub fn slotCount(self: *const DcRenderer, slot: usize) usize {
+        return if (slot < RING_SLOTS) self.counts[slot] else 0;
+    }
+
+    pub fn drawDepthSlot(self: *DcRenderer, slot: usize, view_projection: Mat4, index_count: usize) void {
+        if (slot >= RING_SLOTS or self.vao[slot] == 0 or index_count == 0) return;
+        self.depth_shader.use();
+        self.depth_shader.setMat4("u_mvp", view_projection.m);
+        gl.Enable(gl.DEPTH_TEST);
+        gl.DepthMask(gl.TRUE);
+        gl.Disable(gl.BLEND);
+        gl.Disable(gl.CULL_FACE);
+        gl.BindVertexArray(self.vao[slot]);
+        gl.DrawElements(gl.TRIANGLES, @intCast(index_count), gl.UNSIGNED_INT, 0);
     }
 };

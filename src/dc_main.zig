@@ -483,6 +483,7 @@ pub fn main(init: std.process.Init) !void {
             @floatFromInt(PATCH * @as(i32, @intCast(CHUNK))),
         );
         renderer.uploadAo(
+            renderer.front,
             ao_work.?,
             @floatFromInt(patch_origin * @as(i32, @intCast(CHUNK))),
             @floatFromInt(patch_origin_z * @as(i32, @intCast(CHUNK))),
@@ -1379,6 +1380,7 @@ pub fn main(init: std.process.Init) !void {
                 q_ao.begin();
                 if (ao_enabled and ao_work != null) {
                     renderer.uploadAo(
+                        renderer.front,
                         ao_work.?,
                         @floatFromInt(patch_origin * @as(i32, @intCast(CHUNK))),
                         @floatFromInt(patch_origin_z * @as(i32, @intCast(CHUNK))),
