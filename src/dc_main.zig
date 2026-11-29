@@ -410,7 +410,8 @@ pub fn main(init: std.process.Init) !void {
                 }
                 if (best == null) break;
                 const p = scatter.rocks.items[best.?];
-                std.debug.print("  rock {d}: pos ({d:.1}, {d:.2}, {d:.1}) scale {d:.2} yaw {d:.2}\n", .{ best.?, p.pos[0], p.pos[1], p.pos[2], p.scale, p.yaw });
+                const proud = (1.0 - scatter_mod.ROCK_SINK) * scatter_mod.ROCK_HEIGHT * p.scale;
+                std.debug.print("  rock {d}: pos ({d:.1}, {d:.2}, {d:.1}) scale {d:.2} rising ~{d:.2} m\n", .{ best.?, p.pos[0], p.pos[1], p.pos[2], p.scale, proud });
                 threshold = p.scale;
                 if (p.scale < 1.0) break; // smaller than a boulder: stop, the rest is scree
             }
@@ -422,7 +423,7 @@ pub fn main(init: std.process.Init) !void {
                 const dz = p.pos[2] - player.position.z;
                 if (dx * dx + dz * dz < 9.0) {
                     near += 1;
-                    std.debug.print("  near rock: pos ({d:.2}, {d:.2}, {d:.2}) scale {d:.2} rising ~{d:.2} m\n", .{ p.pos[0], p.pos[1], p.pos[2], p.scale, 0.482 * p.scale - 0.35 });
+                    std.debug.print("  near rock: pos ({d:.2}, {d:.2}, {d:.2}) scale {d:.2} rising ~{d:.2} m\n", .{ p.pos[0], p.pos[1], p.pos[2], p.scale, (1.0 - scatter_mod.ROCK_SINK) * scatter_mod.ROCK_HEIGHT * p.scale });
                 }
             }
             std.debug.print("  rocks within 3 m of the player: {d}\n", .{near});
@@ -532,7 +533,9 @@ pub fn main(init: std.process.Init) !void {
     if (hero_glb_path.len > 0) {
         const path = hero_glb_path;
         if (path.len > 0) {
-            const tris = props.loadHeroGlb(alloc, io, path, 0.6) catch |err| blk: {
+            // 1.0 m wide matches the procedural rock (2 * ROCK_RADIUS); the two meshes swap at the
+            // hero cutoff, so a size mismatch there is a visible pop rather than a detail.
+            const tris = props.loadHeroGlb(alloc, io, path, 1.0) catch |err| blk: {
                 std.debug.print("hero glb: failed to load {s} ({s}); procedural rocks kept\n", .{ path, @errorName(err) });
                 break :blk 0;
             };

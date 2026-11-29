@@ -36,7 +36,17 @@ pub const TREE_TRUNK_TOP: f32 = 2.20;
 pub const BUSH_RADIUS: f32 = 0.60;
 pub const BUSH_TOP: f32 = 0.92;
 pub const ROCK_RADIUS: f32 = 0.50;
-pub const ROCK_TOP: f32 = 0.45;
+/// Visual height of the rock mesh at instance scale 1, base-anchored: the procedural rock is built
+/// 0..ROCK_HEIGHT and `loadHeroGlb` rewrites Y to 0..height, so both meshes share a pivot. Placement
+/// sinks a *fraction* of this instead of a fixed depth; a fixed 0.35 m buried the small stones
+/// completely and left the boulders as rims in the grass.
+pub const ROCK_HEIGHT: f32 = 0.90;
+/// Fraction of a stone's height that sits below the ground. A quarter reads as bedded in; half
+/// buries it. Do not go back to a fixed depth per layer.
+pub const ROCK_SINK: f32 = 0.25;
+/// Collision top above the instance origin (grass rejection). The visible stone reaches
+/// ROCK_HEIGHT above its foot, so the blocker has to use the same number.
+pub const ROCK_TOP: f32 = ROCK_HEIGHT;
 
 /// Props that can swallow a grass clump, tagged by kind and reduced to the footprint that matters.
 pub const BlockerKind = enum(u8) { tree, bush, rock };
@@ -769,11 +779,12 @@ pub fn buildProps(
                 if (!steep and rand01(ix, iz, 0x0CC3) > 0.05) continue;
                 if (rand01(ix, iz, 0x0CC4) > 0.55) continue;
                 const tint = rand01(ix, iz, 0x0CC5);
-                const h = dcw.heightAt(px, pz);
+                const scale = 0.35 + 1.1 * tint;
+                const h = dcw.heightAt(px, pz) + microdetail.height(px, pz);
                 try out.rocks.append(alloc, .{
-                    .pos = .{ px, h - 0.15, pz },
+                    .pos = .{ px, h - ROCK_SINK * ROCK_HEIGHT * scale, pz },
                     .yaw = rand01(ix, iz, 0x0CC6) * std.math.tau,
-                    .scale = 0.35 + 1.1 * tint,
+                    .scale = scale,
                     .tint = tint,
                 });
             }
@@ -825,11 +836,12 @@ pub fn buildProps(
                 const ny = grid.normalY(px, pz);
                 if (ny < 0.72) continue;
                 const tint = rand01(ix, iz, 0x0F05);
-                const h = dcw.heightAt(px, pz);
+                const scale = 2.0 + 1.5 * tint;
+                const h = dcw.heightAt(px, pz) + microdetail.height(px, pz);
                 try out.rocks.append(alloc, .{
-                    .pos = .{ px, h - 0.35, pz },
+                    .pos = .{ px, h - ROCK_SINK * ROCK_HEIGHT * scale, pz },
                     .yaw = rand01(ix, iz, 0x0F06) * std.math.tau,
-                    .scale = 2.0 + 1.5 * tint,
+                    .scale = scale,
                     .tint = tint,
                 });
             }
@@ -862,10 +874,11 @@ pub fn buildProps(
                 const ny = grid.normalY(px, pz);
                 if (ny < 0.62) continue;
                 const tint = rand01(ix, iz, 0x0DD4);
+                const scale = 0.070 + 0.170 * tint;
                 try out.rocks.append(alloc, .{
-                    .pos = .{ px, h - 0.015, pz },
+                    .pos = .{ px, h - ROCK_SINK * ROCK_HEIGHT * scale, pz },
                     .yaw = rand01(ix, iz, 0x0DD5) * std.math.tau,
-                    .scale = 0.070 + 0.170 * tint,
+                    .scale = scale,
                     .tint = tint,
                 });
             }

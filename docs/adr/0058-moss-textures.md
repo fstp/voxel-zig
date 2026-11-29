@@ -42,29 +42,58 @@ stays fixed.
 - The moss normal is blended into the lighting normal by the mask; the moss AO multiplies ambient
   where the moss sits (cheap self-shadowing).
 
+## Placement: the layer had nothing to grow on
+
+The moss was invisible on boulders for three reasons that are all in the stone pipeline, not the
+shader. Fixing them is part of this ADR because a layer with no up-facing geometry cannot show:
+
+- **The stone meshes did not share a pivot or a size.** The procedural rock was built as a centred
+  rugby ball `-ROCK_TOP..+ROCK_TOP` and left open at top and bottom; from any raised camera it read
+  as a hexagonal ring, and an open tube has almost no up-facing area. The imported rock is
+  base-anchored (`loadHeroGlb` rewrites Y to 0..height). The procedural mesh is now base-anchored,
+  capped with a top fan, and both are 1.0 m wide at instance scale 1 (`ROCK_RADIUS * 2`, and the
+  hero GLB is loaded at 1.0 m instead of 0.6 m). `ROCK_HEIGHT = 0.90` describes both.
+- **Placement sank a fixed distance.** `h - 0.15` for clustered stones and `h - 0.35` for boulders
+  ignored the instance scale, so the small stones were buried and the boulders sat deep. Both layers
+  now use `h - ROCK_SINK * ROCK_HEIGHT * scale` with `ROCK_SINK = 0.25`: a quarter of every stone is
+  bedded in whatever its size. Rocks also add the micro-height field to their ground height, so they
+  no longer float on the pebble domes.
+- **The hero draw threw the scatter's scale away.** The ten nearest stones were drawn with a hashed
+  `0.55-1.45` scale and a hashed yaw instead of the instance's own transform, so a 3.2-scale boulder
+  shrank to a 0.6-0.9 m pebble the moment it came within range, and grew back when it left.
+  `hero[k]` now carries `r.scale` and `r.yaw`.
+
+`ROCK_TOP` (the grass blocker top) is now `ROCK_HEIGHT`, matching the visible silhouette.
+
 ## Acceptance (burken, 4K window 3840x2103, ReleaseFast)
 
-- A/B `VOXEL_MOSS=0` vs on at one pose with animation frozen (`VOXEL_ANIM=0`): **0.395 %** of pixels
-  change by more than 8 levels, local max 197. Sky **0.00 %**, tree canopy **0.00 %** (max 1 level),
-  foreground grass **0.00 %**. The stone under test is ~0.1 % of the frame, so the frame-wide number
-  is small by construction while the local change is large.
-- 60.4 fps, worst frame 16.78 ms. The layer adds five texture fetches on stone pixels only.
-- Screenshot pair at ~2.5 m: the up-facing half is moss green with a ragged lower edge and bare grey
-  stone below.
+- A/B `VOXEL_MOSS=0` vs on at one pose with animation frozen (`VOXEL_ANIM=0`), boulder 1.8 m from
+  the eye: **32.99 %** of the frame changes by more than 8 levels, **68.86 %** inside the boulder's
+  screen box, local max 195. Sky 0.63 % (tree silhouettes on the horizon), foreground grass 0.00 %,
+  tree canopy 0.00 %.
+- 60.3-60.6 fps at every pose checked (boulder close-up, meadow, tree.sav, peak.sav, boulder.sav),
+  worst frame 16.76-16.99 ms. No measurable cost: five texture fetches on stone pixels only.
+- Screenshot pair: moss on the upper band of the boulder with a ragged lower edge and bare grey
+  flanks; with the layer off the same stone is uniform grey.
+- The boulder at (79.5, 76.5) now stands 2.16 m proud and 1.9 m wide (scale 3.21), with the moss
+  covering its cap and upper flank.
+- Earlier single-stone A/B, before the placement fix, measured 0.395 % of the frame with sky, tree
+  canopy and foreground grass all at 0.00 %, which is what proved the layer reaches stones only.
 
 ## Verification hooks
 
 - `VOXEL_MOSS=0` removes the layer (the A/B above).
 - `VOXEL_PROP_DUMP=1` prints the largest rocks of the starting patch and every rock within 3 m of
-  the loaded pose. Aiming a "close-up of a boulder" by eye produced three captures of grass and
-  forest before this existed, and a frame with no stone in it proves nothing about the shader.
+  the loaded pose, with the height each one stands above the ground. Aiming a "close-up of a
+  boulder" by eye produced three captures of grass and forest before this existed.
+- Paint the moss magenta (`albedo = mix(albedo, vec3(1,0,1), moss_mask)`) when the question is
+  whether a surface *is* the layer at all: it settled that the big green mass at the old boulder
+  pose was terrain, and that the two small stones were the only moss in frame.
 
 ## Known limitations
 
-- Placement, not shading: the imported moon rock is base-anchored and placed at `h - 0.35`, and the
-  scatter's big "boulders" are 1.9-2.1 m wide but only ~0.6-1.5 m tall. The largest ones read as
-  low rings, and their visible faces are near-vertical, so they carry almost no moss. Lifting the
-  rock instances so a boulder stands proud is a placement change and belongs to its own task; the
-  moss itself is proven on the small and mid stones, which is where it is visible in play.
 - Moss needs up-facing geometry. A stone seen only from the side carries little or none.
 - The moss AO is sampled on the xz projection even where the albedo is triplanar.
+- The hero GLB is 0.82 m tall at the 1.0 m width against the procedural 0.90 m, so near stones are
+  about 9 % shorter than the ones just past the hero cutoff. Below the noise of a 0.6-3.5 m scale
+  range, but it is a real difference.

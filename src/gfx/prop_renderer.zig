@@ -186,13 +186,21 @@ fn buildRock(alloc: std.mem.Allocator) !MeshData {
     var grid: [3][12]u32 = undefined;
     for (0..rings) |ri| {
         const v = @as(f32, @floatFromInt(ri)) / @as(f32, @floatFromInt(rings - 1));
-        const y = (v - 0.5) * 2.0 * scatter.ROCK_TOP;
-        const rad = scatter.ROCK_RADIUS * @sqrt(@max(0.0, 1.0 - 3.2 * (v - 0.5) * (v - 0.5)));
+        // Base-anchored like the imported rock (`loadHeroGlb` rewrites Y to 0..height): the two
+        // meshes swap at the hero cutoff, so they must share a pivot or near stones jump in height.
+        const y = v * scatter.ROCK_HEIGHT;
+        // Wide at the foot, tapering to a small flat top. The old profile was a centred rugby ball
+        // with open ends, which read as a hexagonal ring from any raised camera and had almost no
+        // up-facing geometry, so the moss mask could never land on it.
+        const rad = scatter.ROCK_RADIUS * (1.0 - 0.55 * v * v);
+        // Normal from the profile slope: horizontal at the foot, tilting up towards the top so the
+        // upper band of the stone is what the moss layer sees as "up".
+        const slope = 1.1 * v * scatter.ROCK_RADIUS / scatter.ROCK_HEIGHT;
         for (0..segs) |si| {
             const a = @as(f32, @floatFromInt(si)) / @as(f32, @floatFromInt(segs)) * std.math.tau;
             const cx = @cos(a);
             const sz = @sin(a);
-            const n = Vec3.init(cx, y * 1.2, sz).normalized();
+            const n = Vec3.init(cx, slope, sz).normalized();
             const shade = 0.85 + 0.15 * @sin(@as(f32, @floatFromInt(si)) * 1.7 + @as(f32, @floatFromInt(ri)));
             grid[ri][si] = try addVertex(&md, alloc, .{ cx * rad, y, sz * rad }, .{ n.x, n.y, n.z }, .{ 0.30 * shade, 0.29 * shade, 0.27 * shade }, 0.0);
         }
@@ -203,6 +211,13 @@ fn buildRock(alloc: std.mem.Allocator) !MeshData {
             try addTri(&md, alloc, grid[ri][si], grid[ri + 1][si], grid[ri][sj]);
             try addTri(&md, alloc, grid[ri][sj], grid[ri + 1][si], grid[ri + 1][sj]);
         }
+    }
+    // Top cap. Without it the mesh is a tube: the hole is visible from above and the rim's normals
+    // are vertical, which is the other half of why boulders never showed moss.
+    const cap = try addVertex(&md, alloc, .{ 0.0, scatter.ROCK_HEIGHT, 0.0 }, .{ 0, 1, 0 }, .{ 0.30, 0.29, 0.27 }, 0.0);
+    for (0..segs) |si| {
+        const sj = (si + 1) % segs;
+        try addTri(&md, alloc, grid[rings - 1][si], cap, grid[rings - 1][sj]);
     }
     return md;
 }
@@ -1201,16 +1216,12 @@ pub const PropRenderer = struct {
         var hero: [HERO_ROCKS]Prop = undefined;
         for (chosen[0..n], 0..) |ri, k| {
             const r = rocks[ri];
-            // tint 0.4444 is the vertex shader's neutral (0.80 + 0.45 * tint == 1.0), so the sampled
-            // albedo is not tinted twice; scale 1 because the mesh is already scaled.
-            // Variation that breaks the "one stamp repeated" look: a hash of the rock's world
-            // position drives a per-instance size (0.55-1.45x) and a yaw offset, so two rocks of the
-            // same asset never read as copies.
-            const hj = @sin(r.pos[0] * 12.9898 + r.pos[2] * 78.233) * 43758.5453;
-            const h01 = hj - @floor(hj);
-            const h2 = @sin(r.pos[0] * 39.3467 + r.pos[2] * 11.135) * 24634.6345;
-            const yaw_jitter = (h2 - @floor(h2)) * std.math.tau;
-            hero[k] = .{ .pos = r.pos, .yaw = r.yaw + yaw_jitter, .scale = 0.55 + 0.90 * h01, .tint = 0.4444 };
+            // The scatter's own scale and yaw are the stone's size and orientation. Re-rolling them
+            // here (0.55-1.45 x with a hash yaw) made the ten nearest stones a different size from
+            // the ones just past the hero cutoff, so a boulder shrank to a pebble as it came close.
+            // tint 0.4444 is the vertex shader's neutral (0.80 + 0.45 * tint == 1.0); the GLB's
+            // colour already carries the palette calibration.
+            hero[k] = .{ .pos = r.pos, .yaw = r.yaw, .scale = r.scale, .tint = 0.4444 };
         }
         gl.BindBuffer(gl.ARRAY_BUFFER, self.hero_instances);
         gl.BufferData(gl.ARRAY_BUFFER, @intCast(n * @sizeOf(Prop)), &hero, gl.STATIC_DRAW);
