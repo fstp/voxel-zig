@@ -910,7 +910,7 @@ pub fn main(init: std.process.Init) !void {
             // on the frame a job lands it is already finished and costs only the copy.
             // Drain first, then refill: starting before draining would overwrite the in-flight job's
             // start stamp and report a bogus duration.
-            const taken = try stream.takeJob(io, &uploads, nowNsIo(io));
+            const taken = try stream.takeJob(alloc, io, &uploads, nowNsIo(io));
             if (taken) {
                 std.debug.print("blades: landed +{d} instances, {d:.2} ms from start to upload\n", .{
                     stream.last_landed, @as(f64, @floatFromInt(stream.last_job_ms_ns)) / 1e6,

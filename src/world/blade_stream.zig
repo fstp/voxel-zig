@@ -286,10 +286,13 @@ pub const Stream = struct {
         return self.startJob(io, job, edits);
     }
 
-    /// Main thread, once per frame. If the job is done, its blades move into the cell's part and
-    /// its slot is reserved; `uploads` receives the range to copy. `alloc` must be the allocator
-    /// given to `startJob` -- it is the pool an `await` returns capacity to.
-    pub fn takeJob(self: *Stream, io: std.Io, uploads: *std.ArrayList(Upload), now: i64) !bool {
+    /// Main thread, once per frame. If the job is done, its blades are copied into the cell's part
+    /// and its slot is reserved; `uploads` receives the range to copy.
+    ///
+    /// `alloc` must be the same allocator the stream is otherwise used with (`step`, `commit`,
+    /// `deinit`): the partition list is owned by it. The job's own buffer is a different story — it
+    /// was allocated by the worker with page_allocator and is released with that.
+    pub fn takeJob(self: *Stream, alloc: std.mem.Allocator, io: std.Io, uploads: *std.ArrayList(Upload), now: i64) !bool {
         const job = self.job_ptr orelse return false;
         if (self.job) |*f| f.await(io);
         self.last_job_ms_ns = now - self.job_started_ns;
@@ -303,7 +306,7 @@ pub const Stream = struct {
         for (self.parts.items) |*p| {
             if (p.cx != job.cx or p.cz != job.cz) continue;
             if (!p.wanted or p.built) break;
-            try p.blades.appendSlice(std.heap.page_allocator, job.blades.items);
+            try p.blades.appendSlice(alloc, job.blades.items);
             const need = self.allocSlot(p.blades.items.len) orelse {
                 p.blades.clearRetainingCapacity();
                 return error.BufferFull;
@@ -313,7 +316,7 @@ pub const Stream = struct {
             p.built = true;
             self.built_total += 1;
             self.last_landed = p.blades.items.len;
-            try uploads.append(std.heap.page_allocator, .{ .offset = need.start, .blades = p.blades.items });
+            try uploads.append(alloc, .{ .offset = need.start, .blades = p.blades.items });
             break;
         }
         return true;
@@ -571,4 +574,44 @@ test "stream assigns cells, reuses slots and commits the new patch" {
     // buffer grew by the two entering cells only.
     try std.testing.expect(s.reused_slots >= 1 or s.used > before);
     std.debug.print("stream: patch swap ok, {d} builds total, {d} reused, {d} live\n", .{ s.built_total, s.reused_slots, s.liveCount() });
+}
+
+test "a cell built by a worker job can be dropped by the next patch" {
+    // Regression: takeJob used to append into the partition with page_allocator while commit and
+    // deinit free it with the caller's allocator. The first patch swap that dropped a job-built
+    // cell therefore died with "Invalid free" under the debug allocator (a real crash in game,
+    // only on the async path, which is why it took a streaming storm to show up).
+    const alloc = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var s = try Stream.init(alloc, 4_000_000);
+    defer s.deinit(alloc);
+
+    var uploads: std.ArrayList(Upload) = .empty;
+    defer uploads.deinit(alloc);
+
+    var job = Job{ .cx = 0, .cz = 0 };
+
+    // Four cells; the first one lands through the worker job, the rest through step().
+    s.begin(0, 0, 2, 32.0, 32.0);
+    try std.testing.expect(try s.startJob(io, &job, &.{}));
+    _ = try s.takeJob(alloc, io, &uploads, 0);
+    var done = false;
+    while (!done) done = try s.step(alloc, &.{}, 1, &uploads);
+    _ = s.commit(alloc);
+    try std.testing.expectEqual(@as(usize, 4), s.liveCount());
+    try std.testing.expect(s.built_total >= 4);
+
+    // Move one cell east: the two western cells become unwanted, and the job-built one is among
+    // them, so commit frees a page-allocator-sized list through the caller's allocator if the bug
+    // is back.
+    s.begin(1, 0, 2, 64.0, 32.0);
+    done = false;
+    while (!done) done = try s.step(alloc, &.{}, 1, &uploads);
+    const dropped = s.commit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), dropped);
+    try std.testing.expectEqual(@as(usize, 4), s.liveCount());
+    std.debug.print("stream: job-built cell dropped cleanly\n", .{});
 }
