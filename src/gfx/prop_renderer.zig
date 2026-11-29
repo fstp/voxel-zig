@@ -1239,10 +1239,12 @@ pub const PropRenderer = struct {
             },
             else => {
                 // Deliberately generous: the best fidelity is kept as far out as the frame allows and
-                // the frustum/far culling pays for it (ADR 0061).
-                self.hero_tree_bands[0] = @min(20.0, self.hero_tree_distance);
-                self.hero_tree_bands[1] = @min(34.0, self.hero_tree_distance);
-                self.hero_tree_bands[2] = @min(52.0, self.hero_tree_distance);
+                // the frustum/far culling pays for it (ADR 0061). The top edge is 55 m as of ADR 0075:
+                // measured at 4K, the spawn panorama drops from 61 to 50 fps there, while a pose
+                // standing among the trees pays nothing (2.88 M tris, 60.7 fps at a 70 m edge).
+                self.hero_tree_bands[0] = @min(55.0, self.hero_tree_distance);
+                self.hero_tree_bands[1] = @min(90.0, self.hero_tree_distance);
+                self.hero_tree_bands[2] = @min(135.0, self.hero_tree_distance);
                 self.hero_tree_bands[3] = self.hero_tree_distance;
             },
         }
