@@ -386,6 +386,21 @@ pub fn main(init: std.process.Init) !void {
             player.flying = true;
         }
     }
+    // A save made against an older height field can leave the player under the surface, and back
+    // faces are culled, so the world reads as open sky (ADR 0071). Lift to the surface instead of
+    // spawning buried: the field changed under the save when the ridged mountains went in (ADR 0067).
+    {
+        const ground_y = @max(dcw.heightAt(player.position.x, player.position.z), dcw.SEA_LEVEL);
+        const eye = 1.8;
+        if (player.position.y < ground_y + eye) {
+            std.debug.print("spawn: lifted {d:.1} m to the surface at ({d:.0},{d:.0})\n", .{
+                ground_y + eye - player.position.y,
+                player.position.x,
+                player.position.z,
+            });
+            player.position.y = ground_y + eye;
+        }
+    }
     var camera = vz.Camera{ .fov_y_deg = 70, .near = 0.1, .far = 1000 };
     var patch_origin: i32 = @divFloor(@as(i32, @intFromFloat(player.position.x)), @as(i32, @intCast(CHUNK))) - @divFloor(PATCH, 2);
     var patch_origin_z: i32 = @divFloor(@as(i32, @intFromFloat(player.position.z)), @as(i32, @intCast(CHUNK))) - @divFloor(PATCH, 2);
