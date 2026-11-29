@@ -65,9 +65,21 @@ The ADR 0060 description of complementary coverage is superseded by this paragra
 tests are gone. `VOXEL_TREE_GLB`, `VOXEL_TREE_AGG`, `VOXEL_TREE_AGG_DIST`, `VOXEL_TREE_FORCE_LOD` and
 `VOXEL_TREE_DEBUG` are gone with them. `zig build` and `zig build test` are green after the removal.
 
+## L3 density and boundary verification (same day)
+
+L3's clumps were visibly blockier than the cards, so it was regenerated denser and smaller:
+`--leaf-density 50 --leaf-scale 0.75` instead of 12 @ 1.1. L3 is now 2,112 bark + 2,920 leaf =
+5,032 triangles (was 2,852). At ~1000 far trees that is ~5 M triangles and it still holds
+59.9-62.2 fps at `tree.sav`, with one 30.9 ms frame on a patch swap.
+
+Boundary check: recorded a 6 s walk forward and a 5 s strafe at 8-10 fps and stepped through 12
+frames at 2 fps. Trees crossing the 22 m and 12 m bands change detail between frames without a
+visible pop, and no crown shows ghosting or see-through patches after the dissolve fix. The walk
+passes through trunks (props have no collision), which is a separate, pre-existing behaviour.
+
 ## Remaining follow-ups
 
-1. L3's solid clumps are blockier than the cards at the 34 m boundary; the dissolve hides the switch,
-   not the blockiness. A denser L3 (more clumps) is the knob if it shows.
-2. No frame-by-frame capture across every boundary yet; the dissolve was verified on stills (with and
-   without the windows) and by the frame-rate numbers above.
+1. No automated pop metric across the boundaries — the check is a frame strip read by eye. A pixel
+   diff around a known tree would be the next step if this ever regresses.
+2. L3 still resolves fewer branch tiers than L2; at 34 m the dissolve hides the change but a side-by-side
+   still shows the difference in crown structure.
