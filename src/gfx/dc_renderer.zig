@@ -365,9 +365,12 @@ const fragment_src: [:0]const u8 =
     \\        alt = max(alt, smoothstep(u_snow_line + 14.0, u_snow_line + 30.0, v_pos.y + warp * 3.0));
     \\        float snow_slope = 1.0 - smoothstep(0.36, 0.66, slope);
     \\        snow = alt * snow_slope;
-    \\        // Thin drift breaks up on the ribs; the summits keep their cap.
+    \\        // Thin drift breaks up on the ribs; the summits keep their cap. Two scales, both gentler
+    \\        // than the first version: a 2.2 m noise at 30% read as leopard spots up close.
     \\        vec4 d = noised(v_pos * 0.45 + vec3(13.0, 2.0, 7.0));
-    \\        snow *= 1.0 - 0.30 * smoothstep(0.42, 0.70, d.x) * (1.0 - alt * 0.6);
+    \\        vec4 d2 = noised(v_pos * 0.11 + vec3(3.0, 9.0, 1.0));
+    \\        float drift = 0.55 * smoothstep(0.30, 0.72, d.x) + 0.45 * smoothstep(0.25, 0.75, d2.x);
+    \\        snow *= 1.0 - (0.16 * drift + 0.06) * (1.0 - alt * 0.6);
     \\        n = normalize(n + (d.yzw * 0.9 + m.yzw * 0.3) * snow);
     \\        float shore = abs(v_pos.y - u_sea_level) + warp * 1.5;
     \\        mud = (1.0 - smoothstep(0.0, u_mud_band, shore))

@@ -367,6 +367,26 @@ pub fn main(init: std.process.Init) !void {
     const all_verts_s = all_verts.items;
     const all_idx_s = all_idx.items;
     std.debug.print("DC viewer: {d} verts, {d} quads over {d} skirted chunks\n", .{ all_verts_s.len, first.quads, PATCH * PATCH });
+    // VOXEL_DC_MESH_CHECK=1: the rendered mesh against the analytic field. Props are placed on
+    // heightAt, so a mesh that sits below the field by metres on ridges is exactly what makes rocks
+    // and snow patches appear to float there.
+    if (init.environ_map.get("VOXEL_DC_MESH_CHECK") != null) {
+        var above: f32 = 0;
+        var below: f32 = 0;
+        var ax: f32 = 0;
+        var az: f32 = 0;
+        for (all_verts_s) |v| {
+            const h = dcw.heightAt(v.pos[0], v.pos[2]);
+            const d = h - v.pos[1];
+            if (d > above) {
+                above = d;
+                ax = v.pos[0];
+                az = v.pos[2];
+            }
+            if (d < below) below = d;
+        }
+        std.debug.print("mesh check: field above mesh by {d:.2} m at ({d:.0},{d:.0}); field below mesh by {d:.2} m\n", .{ above, ax, az, -below });
+    }
     std.debug.print("kernel: emitted {d}, skipped_missing {d}, skipped_bounds {d}, ambiguous cells {d}, degenerate quads {d}, min tri area {d:.6}\n", .{
         first.quads, first.skipped_missing, first.skipped_bounds, first.ambiguous, first.degenerate, first.min_area,
     });
@@ -429,6 +449,26 @@ pub fn main(init: std.process.Init) !void {
         scatter.shore.items.len,
         @as(f64, @floatFromInt(nowNsIo(io) - scatter_t0)) / 1e6,
     });
+    // VOXEL_DC_MESH_CHECK=1 also compares props with the field: a prop whose origin sits metres
+    // above heightAt is what reads as floating, whatever placed it.
+    if (init.environ_map.get("VOXEL_DC_MESH_CHECK") != null) {
+        var worst: f32 = -1e9;
+        var wx: f32 = 0;
+        var wz: f32 = 0;
+        var wy: f32 = 0;
+        inline for (.{ scatter.rocks, scatter.snow, scatter.bushes, scatter.trees }) |list| {
+            for (list.items) |p| {
+                const d = p.pos[1] - dcw.heightAt(p.pos[0], p.pos[2]);
+                if (d > worst) {
+                    worst = d;
+                    wx = p.pos[0];
+                    wy = p.pos[1];
+                    wz = p.pos[2];
+                }
+            }
+        }
+        std.debug.print("prop check: worst prop is {d:.2} m above the field at ({d:.0},{d:.0}) y {d:.1}\n", .{ worst, wx, wz, wy });
+    }
     // VOXEL_PROP_DUMP=1 lists the largest rocks of the starting patch with their world positions.
     // Verification poses need a boulder that is provably in frame: aiming by eye kept producing
     // captures of grass and forest that proved nothing about the stone shader.
