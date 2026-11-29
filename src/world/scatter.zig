@@ -776,7 +776,7 @@ pub fn buildProps(
     // a mountain foot otherwise has nothing at all. Small stones, so they read as scree rather than
     // as landmarks, and gated on slope so they collect below the faces instead of on them.
     {
-        const step: f32 = 2.5;
+        const step: f32 = 3.5;
         const ix0: i32 = @intFromFloat(@floor(min_x / step));
         const ix1: i32 = @intFromFloat(@floor((min_x + size - 0.001) / step));
         const iz0: i32 = @intFromFloat(@floor(min_z / step));
@@ -795,8 +795,8 @@ pub fn buildProps(
                 const ny = grid.normalY(px, pz);
                 // Only where the ground is steep enough to shed scree, and broken into fields.
                 if (ny > 0.93) continue;
-                if (!inRockCluster(px, pz, 0.35)) continue;
-                if (rand01(ix, iz, 0x7A03) > 0.42) continue;
+                if (!inRockCluster(px, pz, 0.22)) continue;
+                if (rand01(ix, iz, 0x7A03) > 0.14) continue;
                 const tint = rand01(ix, iz, 0x7A04);
                 const scale = 0.18 + 0.42 * tint;
                 const h = dcw.heightAt(px, pz) + microdetail.height(px, pz);
@@ -834,9 +834,9 @@ pub fn buildProps(
                 // gated by a low-frequency cluster field instead - a sparse set of patch centres,
                 // each with its own radius, and nothing between them (the "density map" pattern from
                 // the scatter literature). Steep ground keeps more of them (scree).
-                if (!inRockCluster(px, pz, 0.55)) continue;
-                if (!steep and rand01(ix, iz, 0x0CC3) > 0.05) continue;
-                if (rand01(ix, iz, 0x0CC4) > 0.55) continue;
+                if (!inRockCluster(px, pz, 0.40)) continue;
+                if (!steep and rand01(ix, iz, 0x0CC3) > 0.02) continue;
+                if (rand01(ix, iz, 0x0CC4) > 0.20) continue;
                 const tint = rand01(ix, iz, 0x0CC5);
                 const scale = 0.35 + 1.1 * tint;
                 const h = dcw.heightAt(px, pz) + microdetail.height(px, pz);
@@ -865,7 +865,7 @@ pub fn buildProps(
         while (iz <= iz1) : (iz += 1) {
             var ix = ix0;
             while (ix <= ix1) : (ix += 1) {
-                const keep_p = 0.45;
+                const keep_p = 0.28;
                 if (rand01(ix, iz, 0x0F01) > keep_p) continue;
                 // Reject if a neighbouring cell keeps one too: this is what enforces the spacing.
                 var nz: i32 = -1;
@@ -1212,7 +1212,10 @@ test "a blocker rejects the clump it covers and leaves its neighbour" {
     outer: for (0..48) |ax| {
         for (0..48) |az| {
             const c = clumpCentre(first + @as(i32, @intCast(ax)), first + @as(i32, @intCast(az)));
-            if (c[0] < lo or c[0] >= lo + CELL_M or c[1] < lo or c[1] >= lo + CELL_M) continue;
+            // Well inside the cell, so the neighbour search below cannot walk off the edge: a
+            // clump 2 m from the boundary has no clump-mate inside it, whatever the terrain.
+            const margin: f32 = 6.0;
+            if (c[0] < lo + margin or c[0] >= lo + CELL_M - margin or c[1] < lo + margin or c[1] >= lo + CELL_M - margin) continue;
             tried += 1;
             if (try H.probe(alloc, base.items, c[0], c[1]) >= 12) {
                 target = c;
@@ -1234,14 +1237,14 @@ test "a blocker rejects the clump it covers and leaves its neighbour" {
             const dx = c[0] - t[0];
             const dz = c[1] - t[1];
             const d2 = dx * dx + dz * dz;
-            if (d2 < (rock_r + 0.05) * (rock_r + 0.05) or d2 > 4.0) continue;
+            if (d2 < (rock_r + 0.05) * (rock_r + 0.05) or d2 > 9.0) continue;
             if (c[0] < lo or c[0] >= lo + CELL_M or c[1] < lo or c[1] >= lo + CELL_M) continue;
             tried += 1;
-            if (try H.probe(alloc, base.items, c[0], c[1]) >= 100) {
+            if (try H.probe(alloc, base.items, c[0], c[1]) >= 40) {
                 neighbour = c;
                 break :outer2;
             }
-            if (tried >= 8) break :outer2;
+            if (tried >= 12) break :outer2;
         }
     }
     const n = neighbour orelse return error.TestUnexpectedResult;

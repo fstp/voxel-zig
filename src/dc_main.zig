@@ -299,7 +299,9 @@ pub fn main(init: std.process.Init) !void {
     if (init.environ_map.get("VOXEL_SURFACES")) |raw| {
         if (raw.len > 0 and raw[0] == '0') surfaces = 0.0;
     }
-    const snow_line: f32 = 68.0;
+    // The snow line went up with the plains: at 68 the open ground kept a white cap that made the
+    // whole map read as alpine no matter what the height field did.
+    const snow_line: f32 = 74.0;
     const mud_band: f32 = 1.4;
     var ao_enabled = true;
     if (init.environ_map.get("VOXEL_AO")) |raw| {
@@ -943,12 +945,18 @@ pub fn main(init: std.process.Init) !void {
         var n: usize = 0;
         var hi_x: f32 = 0;
         var hi_z: f32 = 0;
+        var lo_x: f32 = 0;
+        var lo_z: f32 = 0;
         var z = pz0;
         while (z < pz0 + span) : (z += 2.0) {
             var x = px0;
             while (x < px0 + span) : (x += 2.0) {
                 const h = dcw.heightAt(x, z);
-                lo = @min(lo, h);
+                if (h < lo) {
+                    lo = h;
+                    lo_x = x;
+                    lo_z = z;
+                }
                 sum += h;
                 n += 1;
                 if (h > hi) {
@@ -958,8 +966,41 @@ pub fn main(init: std.process.Init) !void {
                 }
             }
         }
-        std.debug.print("terrain: min {d:.1}  mean {d:.1}  max {d:.1}  highest at ({d:.0},{d:.0})  sea {d:.1}\n", .{
-            lo, sum / @as(f32, @floatFromInt(@max(n, 1))), hi, hi_x, hi_z, dcw.SEA_LEVEL,
+        // How much of the patch is walkable-open ground: the fraction of samples whose local slope
+        // is gentle, and of those, how many are also above the water. This is the number that says
+        // whether the plains mask is doing anything, which eyeballing a ridge shot cannot.
+        var gentle: usize = 0;
+        var gentle_dry: usize = 0;
+        const step_sample: f32 = 2.0;
+        var zz = pz0;
+        while (zz < pz0 + span) : (zz += step_sample) {
+            var xx = px0;
+            while (xx < px0 + span) : (xx += step_sample) {
+                const h0 = dcw.heightAt(xx, zz);
+                const hx = dcw.heightAt(xx + step_sample, zz);
+                const hz = dcw.heightAt(xx, zz + step_sample);
+                const slope = @sqrt((hx - h0) * (hx - h0) + (hz - h0) * (hz - h0)) / step_sample;
+                if (slope < 0.20) {
+                    gentle += 1;
+                    if (h0 > dcw.SEA_LEVEL) gentle_dry += 1;
+                }
+            }
+        }
+        std.debug.print("terrain: min {d:.1}  mean {d:.1}  max {d:.1}  highest at ({d:.0},{d:.0})  lowest at ({d:.0},{d:.0})  sea {d:.1}\n", .{
+            lo, sum / @as(f32, @floatFromInt(@max(n, 1))), hi, hi_x, hi_z, lo_x, lo_z, dcw.SEA_LEVEL,
+        });
+        var plains_sum: f32 = 0;
+        var zq = pz0;
+        while (zq < pz0 + span) : (zq += 4.0) {
+            var xq = px0;
+            while (xq < px0 + span) : (xq += 4.0) plains_sum += dcw.plainsAt(xq, zq);
+        }
+        const plains_mean = plains_sum / 4096.0;
+        const denom: f32 = @floatFromInt(@max(n, 1));
+        std.debug.print("terrain: gentle (slope<0.20) {d:.1}%  of it dry {d:.1}%  plains mask mean {d:.2}\n", .{
+            100.0 * @as(f32, @floatFromInt(gentle)) / denom,
+            100.0 * @as(f32, @floatFromInt(gentle_dry)) / denom,
+            plains_mean,
         });
     }
 
@@ -1702,6 +1743,7 @@ pub fn main(init: std.process.Init) !void {
         q_water.begin();
         water.draw(
             vp,
+            camera.view(),
             camera.position,
             lighting.sun_dir,
             lighting.sun_colour,

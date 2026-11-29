@@ -51,7 +51,33 @@ pub fn heightAt(x: f32, z: f32) f32 {
     const mountain = sum / total; // 0..1, crests near 1
     // Mountains only where the continent term is high, so the lowlands keep the sea and the lakes.
     const mask = std.math.clamp((big + 0.20) / 0.55, 0.0, 1.0);
-    return base + 16.0 * big + 74.0 * mountain * mask + 3.0 * detail;
+    const full = base + 16.0 * big + 66.0 * mountain * mask + 3.0 * detail;
+    // Plains. One low-frequency field decides, over a few hundred metres, whether a district is
+    // mountain country or open ground, and the ridged term is blended out where it is plains. Lerping
+    // to a separate gentle field rather than shrinking the peaks keeps the mountains that remain as
+    // sharp as they were - a global scale would flatten them too - and it gives the map somewhere to
+    // walk that is not a slope.
+    const plains = plainsAt(x, z);
+    // The plains field has to be flat by the same measure the eye uses, i.e. its slope. `detail` is
+    // the 24 m octave: five metres of it is a 0.65 gradient, which is a hillside, not a plain. So the
+    // plains carry a low-frequency field of their own plus a token amount of the fine detail.
+    const wide = noise.fbm2(SEED + 41, x * 0.0035, z * 0.0035, 3, 2.0, 0.5);
+    const flat = base + 7.0 * wide + 9.0 + 0.8 * detail;
+    return full * (1.0 - plains) + flat * plains;
+}
+
+/// How much of the height field at (x, z) is plains rather than mountain: 0 = ridged terrain,
+/// 1 = open ground. Exposed so the terrain statistics can report what fraction of the patch the
+/// plains mask actually covers - tuning it blindly by looking at ridge shots got nowhere.
+pub fn plainsAt(x: f32, z: f32) f32 {
+    const n = noise.perlin2(SEED + 311, x * 0.0065, z * 0.0065);
+    return smoothstepf(-0.34, 0.26, n);
+}
+
+/// Hermite smoothstep; Zig has none in std.
+fn smoothstepf(edge0: f32, edge1: f32, x: f32) f32 {
+    const t = std.math.clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
 }
 
 pub const Vertex = extern struct {
