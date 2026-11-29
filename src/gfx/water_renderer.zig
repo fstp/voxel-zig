@@ -24,12 +24,52 @@ const vertex_src =
     \\uniform float u_min_z;
     \\uniform float u_size;
     \\uniform float u_sea;
+    \\uniform float u_time;
+    \\uniform vec3 u_eye;
     \\out vec3 v_world;
     \\out float v_depth;
+    \\out vec3 v_normal;
+    \\
+    \\// Deep-water Gerstner sum: four wave trains whose horizontal motion (the Q term) sharpens the
+    \\// crests instead of leaving rolling sine hills. Wavelengths are chosen against the grid: 58 m
+    \\// and 23 m are resolved by 2.67 m cells, 11 m is marginal, 5.5 m only adds chop near the eye.
+    \\// Amplitude fades with distance so the far field cannot alias into a shimmering mess.
+    \\void gerstner(vec2 p, float t, float fade, out vec3 disp, out vec3 n) {
+    \\    vec2 dirs[4] = vec2[4](normalize(vec2(1.0, 0.30)), normalize(vec2(0.70, -0.70)),
+    \\                           normalize(vec2(-0.30, 1.0)), normalize(vec2(0.20, 0.95)));
+    \\    float lam[4] = float[4](58.0, 23.0, 11.0, 5.5);
+    \\    float amp[4] = float[4](0.24, 0.19, 0.085, 0.035);
+    \\    float q[4]   = float[4](0.45, 0.45, 0.40, 0.35);
+    \\    disp = vec3(0.0);
+    \\    vec3 tx = vec3(1.0, 0.0, 0.0);
+    \\    vec3 tz = vec3(0.0, 0.0, 1.0);
+    \\    for (int i = 0; i < 4; ++i) {
+    \\        float k = 6.2831853 / lam[i];
+    \\        float w = sqrt(9.81 * k);
+    \\        float a = amp[i] * fade;
+    \\        float f = k * dot(dirs[i], p) - w * t;
+    \\        float s = sin(f);
+    \\        float c = cos(f);
+    \\        float qa = q[i] * a;
+    \\        disp.x += qa * dirs[i].x * c;
+    \\        disp.z += qa * dirs[i].y * c;
+    \\        disp.y += a * s;
+    \\        tx += vec3(-qa * dirs[i].x * dirs[i].x * s, a * dirs[i].x * c, -qa * dirs[i].x * dirs[i].y * s);
+    \\        tz += vec3(-qa * dirs[i].x * dirs[i].y * s, a * dirs[i].y * c, -qa * dirs[i].y * dirs[i].y * s);
+    \\    }
+    \\    n = normalize(cross(tz, tx));
+    \\}
+    \\
     \\void main() {
-    \\    vec3 p = vec3(u_min_x + a_xz.x * u_size, u_sea, u_min_z + a_xz.y * u_size);
+    \\    vec3 base = vec3(u_min_x + a_xz.x * u_size, u_sea, u_min_z + a_xz.y * u_size);
+    \\    float fade = 1.0 - smoothstep(70.0, 260.0, length(base - u_eye));
+    \\    vec3 disp;
+    \\    vec3 n;
+    \\    gerstner(base.xz, u_time, fade, disp, n);
+    \\    vec3 p = base + disp;
     \\    v_world = p;
     \\    v_depth = a_depth;
+    \\    v_normal = n;
     \\    gl_Position = u_view_proj * vec4(p, 1.0);
     \\}
 ;
@@ -38,9 +78,12 @@ const fragment_src =
     \\#version 330 core
     \\in vec3 v_world;
     \\in float v_depth;
+    \\in vec3 v_normal;
     \\uniform vec3 u_eye;
     \\uniform vec3 u_sun_dir;
     \\uniform vec3 u_sun_colour;
+    \\uniform vec3 u_zenith;
+    \\uniform vec3 u_horizon;
     \\uniform mat4 u_light_vp[2];
     \\uniform sampler2D u_shadow0;
     \\uniform sampler2D u_shadow1;
@@ -51,6 +94,10 @@ const fragment_src =
     \\uniform float u_fog_height;
     \\uniform float u_fog_base;
     \\uniform float u_time;
+    \\uniform sampler2D u_reflection;
+    \\uniform float u_reflect;
+    \\uniform vec2 u_screen;
+    \\uniform float u_debug;
     \\out vec4 frag_colour;
     \\float shadowCascade(mat4 lvp, sampler2D map, vec3 world, vec3 n) {
     \\    vec4 lp = lvp * vec4(world + n * 0.10, 1.0);
@@ -88,48 +135,71 @@ const fragment_src =
     \\    return mix(s0, s1, smoothstep(55.0, 75.0, d));
     \\}
     \\
-    \\vec3 wave_normal(vec2 p, float t) {
-    \\    vec2 d1 = normalize(vec2(1.0, 0.35));
-    \\    vec2 d2 = normalize(vec2(-0.4, 1.0));
-    \\    vec2 d3 = normalize(vec2(0.7, -0.6));
-    \\    float s1 = cos(dot(p, d1) * 0.45 + t * 1.1) * 0.045;
-    \\    float s2 = cos(dot(p, d2) * 1.05 + t * 1.7) * 0.022;
-    \\    float s3 = cos(dot(p, d3) * 2.70 + t * 2.3) * 0.012;
-    \\    return normalize(vec3(-(d1.x * s1 + d2.x * s2 + d3.x * s3), 1.0,
-    \\                          -(d1.y * s1 + d2.y * s2 + d3.y * s3)));
+    \\// Short crested chop on top of the Gerstner normal. Two scrolling trains plus a crossing term:
+    \\// cheap, textureless, and it is what makes the sun glint sparkle instead of sliding smoothly.
+    \\vec3 detailNormal(vec3 n, vec2 p, float t, float dist) {
+    \\    vec2 d1 = normalize(vec2(0.8, 0.6));
+    \\    vec2 d2 = normalize(vec2(-0.6, 0.8));
+    \\    float f1 = sin(dot(p, d1) * 2.9 + t * 2.4);
+    \\    float f2 = sin(dot(p, d2) * 5.3 - t * 3.1);
+    \\    float f3 = sin(dot(p, d1) * 9.7 + dot(p, d2) * 3.9 + t * 4.6);
+    \\    float amp = 0.070 * (1.0 - smoothstep(40.0, 220.0, dist));
+    \\    n = normalize(n + vec3(d1.x * (f1 + 0.5 * f3), 0.0, d1.y * (f1 + 0.5 * f3)) * amp * 2.0);
+    \\    n = normalize(n + vec3(d2.x * f2, 0.0, d2.y * f2) * amp * 1.6);
+    \\    return n;
     \\}
     \\
     \\void main() {
-    \\    vec3 n = wave_normal(v_world.xz, u_time);
+    \\    float cam_dist = length(v_world - u_eye);
+    \\    vec3 n = detailNormal(normalize(v_normal), v_world.xz, u_time, cam_dist);
     \\    vec3 view = normalize(u_eye - v_world);
     \\    float ndv = max(dot(n, view), 0.0);
-    \\    float fresnel = pow(1.0 - ndv, 4.0);
+    \\    float fresnel = 0.02 + 0.98 * pow(1.0 - ndv, 4.0);
     \\    float depth = max(v_depth, 0.0);
     \\
-    \\    vec3 shallow = vec3(0.070, 0.220, 0.200);
-    \\    vec3 deep = vec3(0.008, 0.035, 0.055);
+    \\    vec3 shallow = vec3(0.055, 0.190, 0.185);
+    \\    vec3 deep = vec3(0.010, 0.045, 0.070);
     \\    vec3 body = mix(shallow, deep, clamp(depth / 8.0, 0.0, 1.0));
-    \\    vec3 sky = vec3(0.360, 0.520, 0.700);
-    \\    vec3 col = body + sky * fresnel * 0.55;
+    \\    // Sunlight scattering through thin water near the shore.
+    \\    float sss = pow(max(dot(view, -u_sun_dir), 0.0), 3.0) * (1.0 - clamp(depth / 3.0, 0.0, 1.0));
+    \\    body += u_sun_colour * sss * 0.16;
+    \\
+    \\    vec3 refl;
+    \\    if (u_reflect > 0.5) {
+    \\        vec2 uv = gl_FragCoord.xy / u_screen;
+    \\        // The reflection is distorted by the surface slope, the way a real wave bends the image.
+    \\        // A gentle bend: enough to read as a wave, small enough that the mirror image stays legible.
+    \\        uv += n.xz * (0.020 / (1.0 + cam_dist * 0.03));
+    \\        refl = texture(u_reflection, clamp(uv, vec2(0.001), vec2(0.999))).rgb;
+    \\    } else {
+    \\        vec3 r = reflect(-view, n);
+    \\        float h = clamp(r.y, 0.0, 1.0);
+    \\        refl = mix(u_horizon, u_zenith, pow(h, 0.45));
+    \\        refl += u_sun_colour * pow(max(dot(r, u_sun_dir), 0.0), 400.0) * 2.0;
+    \\    }
+    \\    // Water reflections are darker and cooler than the sky they mirror.
+    \\    if (u_debug > 0.5) {
+    \\        frag_colour = vec4(pow(max(refl, 0.0), vec3(0.4545)), 1.0);
+    \\        return;
+    \\    }
+    \\    vec3 col = mix(body, refl * vec3(0.80, 0.88, 0.98), fresnel);
     \\
     \\    vec3 half_dir = normalize(view + u_sun_dir);
-    \\    float spec = pow(max(dot(n, half_dir), 0.0), 90.0);
+    \\    float nh = max(dot(n, half_dir), 0.0);
+    \\    float spec = pow(nh, 700.0) * 3.0 + pow(nh, 90.0) * 0.20;
     \\    float shadow = sunShadow(v_world, n);
     \\    body *= mix(0.72, 1.0, shadow);
-    \\    col += u_sun_colour * spec * shadow * 0.35;
+    \\    col += u_sun_colour * spec * shadow;
     \\
-    \\    // Shallow water shows the bed; the deep is nearly opaque; a grazing view reflects more.
-    \\    float alpha = mix(0.30, 0.92, clamp(depth / 3.0, 0.0, 1.0));
+    \\    float alpha = mix(0.42, 0.96, clamp(depth / 3.0, 0.0, 1.0));
     \\    alpha = clamp(alpha + fresnel * 0.35, 0.0, 1.0);
     \\
-    \\    // A soft, moving foam band right at the shoreline (depth < 0.6 m).
     \\    float foam = 1.0 - smoothstep(0.0, 0.6, depth);
     \\    foam *= 0.55 + 0.45 * sin(v_world.x * 0.9 + v_world.z * 0.7 + u_time * 1.6);
     \\    foam = max(foam, 0.0);
     \\    col = mix(col, vec3(0.74, 0.80, 0.78), foam * 0.55);
     \\    alpha = max(alpha, foam * 0.65);
     \\
-    \\    // Gamma-encode first, then mix the fog in display space, matching the terrain shader.
     \\    vec3 outc = pow(max(col, 0.0), vec3(0.4545));
     \\    vec3 ray = v_world - u_eye;
     \\    float dist = length(ray);
@@ -295,6 +365,13 @@ pub const WaterRenderer = struct {
         min_z: f32,
         size: f32,
         shadow: *ShadowRenderer,
+        zenith: Vec3,
+        horizon: Vec3,
+        reflection_tex: u32,
+        screen_w: f32,
+        screen_h: f32,
+        reflect_on: bool,
+        debug_show_reflection: bool,
     ) void {
         if (self.vao[self.front] == 0) return;
 
@@ -319,6 +396,17 @@ pub const WaterRenderer = struct {
         self.shader.setFloat("u_fog_height", fog_height);
         self.shader.setFloat("u_fog_base", fog_base);
         self.shader.setFloat("u_time", time);
+        self.shader.setVec3("u_zenith", .{ zenith.x, zenith.y, zenith.z });
+        self.shader.setVec3("u_horizon", .{ horizon.x, horizon.y, horizon.z });
+        const on = reflect_on and reflection_tex != 0;
+        self.shader.setFloat("u_reflect", if (on) 1.0 else 0.0);
+        self.shader.setFloat2("u_screen", .{ @max(screen_w, 1.0), @max(screen_h, 1.0) });
+        self.shader.setFloat("u_debug", if (debug_show_reflection) 1.0 else 0.0);
+        if (on) {
+            gl.ActiveTexture(gl.TEXTURE0);
+            gl.BindTexture(gl.TEXTURE_2D, reflection_tex);
+            self.shader.setInt("u_reflection", 0);
+        }
         gl.BindVertexArray(self.vao[self.front]);
         gl.DrawElements(gl.TRIANGLES, @intCast(self.indices.len), gl.UNSIGNED_INT, 0);
         gl.Disable(gl.BLEND);

@@ -50,6 +50,7 @@ pub const gfx = struct {
     pub const Hud = @import("gfx/hud.zig").Hud;
     pub const DcRenderer = @import("gfx/dc_renderer.zig").DcRenderer;
     pub const WaterRenderer = @import("gfx/water_renderer.zig").WaterRenderer;
+    pub const planar_reflection = @import("gfx/planar_reflection.zig");
     pub const GrassRenderer = @import("gfx/grass_renderer.zig").GrassRenderer;
     pub const PropRenderer = @import("gfx/prop_renderer.zig").PropRenderer;
     pub const ShadowRenderer = @import("gfx/shadow_renderer.zig").ShadowRenderer;

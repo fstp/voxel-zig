@@ -12,6 +12,7 @@ const gl = @import("gl");
 const dcw = vz.world.dc_world;
 const DcPlayer = vz.player.DcPlayer;
 const WaterRenderer = vz.gfx.WaterRenderer;
+const planar_reflection = vz.gfx.planar_reflection;
 const GrassRenderer = vz.gfx.GrassRenderer;
 const PropRenderer = vz.gfx.PropRenderer;
 const scatter_mod = vz.world.scatter;
@@ -320,6 +321,31 @@ pub fn main(init: std.process.Init) !void {
         player.yaw = ps.yaw;
         player.pitch = ps.pitch;
         player.flying = ps.flying;
+    }
+    // VOXEL_DC_POS="x y z yaw pitch": place the camera exactly, for looking at one thing (water,
+    // a shoreline, a tree) without flying there by hand.
+    if (init.environ_map.get("VOXEL_DC_POS")) |raw| {
+        var it = std.mem.tokenizeAny(u8, raw, " ,");
+        var vals: [5]f32 = undefined;
+        var n: usize = 0;
+        while (n < 5) : (n += 1) {
+            const tok = it.next() orelse break;
+            vals[n] = std.fmt.parseFloat(f32, tok) catch 0.0;
+        }
+        if (n == 5) {
+            player.position = Vec3.init(vals[0], vals[1], vals[2]);
+            player.yaw = vals[3];
+            player.pitch = vals[4];
+            player.flying = true;
+        } else if (n == 4) {
+            // "x z yaw pitch": stand just above whatever is there (or just above the sea if it is
+            // water), which is the quick way to get a ground-level look at a shoreline.
+            const y = @max(dcw.heightAt(vals[0], vals[1]), dcw.SEA_LEVEL) + 1.8;
+            player.position = Vec3.init(vals[0], y, vals[1]);
+            player.yaw = vals[2];
+            player.pitch = vals[3];
+            player.flying = true;
+        }
     }
     var camera = vz.Camera{ .fov_y_deg = 70, .near = 0.1, .far = 1000 };
     var patch_origin: i32 = @divFloor(@as(i32, @intFromFloat(player.position.x)), @as(i32, @intCast(CHUNK))) - @divFloor(PATCH, 2);
@@ -713,6 +739,29 @@ pub fn main(init: std.process.Init) !void {
         );
         std.debug.print("water: patch grid built in {d:.1} ms\n", .{@as(f64, @floatFromInt(nowNsIo(io) - t0)) / 1e6});
     }
+    // VOXEL_DC_FIND_WATER=1: name the deepest water in the patch, so a water test does not have to
+    // guess coordinates. One-off diagnostic, two seconds of scanning at startup.
+    if (init.environ_map.get("VOXEL_DC_FIND_WATER") != null) {
+        const px0: f32 = @floatFromInt(patch_origin * @as(i32, @intCast(CHUNK)));
+        const pz0: f32 = @floatFromInt(patch_origin_z * @as(i32, @intCast(CHUNK)));
+        const span: f32 = @floatFromInt(PATCH * @as(i32, @intCast(CHUNK)));
+        var best_x: f32 = px0;
+        var best_z: f32 = pz0;
+        var best_d: f32 = 0;
+        var z = pz0;
+        while (z < pz0 + span) : (z += 2.0) {
+            var x = px0;
+            while (x < px0 + span) : (x += 2.0) {
+                const d = dcw.SEA_LEVEL - dcw.heightAt(x, z);
+                if (d > best_d) {
+                    best_d = d;
+                    best_x = x;
+                    best_z = z;
+                }
+            }
+        }
+        std.debug.print("water: deepest {d:.1} m at ({d:.0},{d:.0})\n", .{ best_d, best_x, best_z });
+    }
 
     // ADR 0008: the engine draws into an sRGB framebuffer and every shader writes LINEAR, so the
     // hardware does the encode. The spike omitted this line, which is why its terrain looked washed
@@ -744,6 +793,18 @@ pub fn main(init: std.process.Init) !void {
     var q_grass = GpuQuery{};
     var q_props = GpuQuery{};
     var q_water = GpuQuery{};
+    var q_reflect = GpuQuery{};
+    var water_reflection = planar_reflection.PlanarReflection{};
+    defer water_reflection.deinit();
+    // VOXEL_WATER_REFLECT=0 turns the planar pass off; on by default (ADR 0065).
+    const water_reflect = if (init.environ_map.get("VOXEL_WATER_REFLECT")) |raw| !(raw.len > 0 and raw[0] == '0') else true;
+    // VOXEL_WATER_DEBUG=1 blits the reflection target; =2 makes the water shader output the
+    // reflection it sampled, which is what shows a UV mistake from a faint reflection.
+    const water_debug_mode: u2 = if (init.environ_map.get("VOXEL_WATER_DEBUG")) |raw|
+        (if (raw.len > 0 and raw[0] == '2') @as(u2, 2) else @as(u2, 1))
+    else
+        0;
+    const water_debug = water_debug_mode == 2;
     var q_water_swap = GpuQuery{};
     var q_swprops = GpuQuery{};
     var q_hud = GpuQuery{};
@@ -1203,6 +1264,48 @@ pub fn main(init: std.process.Init) !void {
         props.drawShore(vp, camera.position, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow);
 
         q_props.end();
+        // Planar reflection (ADR 0065): the scene once more from a camera mirrored across the water
+        // plane, half res, with the frustum clipped at the surface so the seabed cannot leak in.
+        // Grass is skipped - at half res it reads as noise and would cost a full instanced pass.
+        var reflect_tex: u32 = 0;
+        if (water_reflect and !bg_magenta) {
+            water_reflection.ensure(@divTrunc(window.width, 2), @divTrunc(window.height, 2));
+            const vp_r = planar_reflection.mirroredViewProjection(camera.view(), camera.projection(aspect), dcw.SEA_LEVEL);
+            const eye_r = Vec3.init(camera.position.x, 2.0 * dcw.SEA_LEVEL - camera.position.y, camera.position.z);
+            q_reflect.begin();
+            water_reflection.begin();
+            sky.draw(vp_r, eye_r, &sun, true, cloud_shift);
+            renderer.draw(
+                vp_r,
+                eye_r,
+                lighting.sun_dir,
+                lighting.sun_colour,
+                lighting.ambient_ground,
+                sky_sh.c,
+                fog_col,
+                fog_sun,
+                fog_density,
+                fog_height,
+                fog_base,
+                atmosphere,
+                detail,
+                surfaces,
+                dcw.SEA_LEVEL,
+                snow_line,
+                mud_band,
+                &shadow,
+                all_idx.items.len,
+            );
+            props.drawTrees(vp_r, eye_r, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow, scatter.trees.items);
+            props.drawRocksWithHero(alloc, vp_r, eye_r, player.forward(), lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow);
+            props.drawBushes(vp_r, eye_r, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow);
+            props.drawSnow(vp_r, eye_r, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow);
+            props.drawShore(vp_r, eye_r, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow);
+            water_reflection.end(window.width, window.height);
+            q_reflect.end();
+            reflect_tex = water_reflection.texture();
+        }
+
         q_water.begin();
         water.draw(
             vp,
@@ -1219,9 +1322,24 @@ pub fn main(init: std.process.Init) !void {
             @floatFromInt(patch_origin_z * @as(i32, @intCast(CHUNK))),
             @floatFromInt(PATCH * @as(i32, @intCast(CHUNK))),
             &shadow,
+            ramp.zenith,
+            ramp.horizon,
+            reflect_tex,
+            @floatFromInt(window.width),
+            @floatFromInt(window.height),
+            reflect_tex != 0,
+            water_debug,
         );
 
         q_water.end();
+        // VOXEL_WATER_DEBUG=1: blit the reflection target to the screen. The only way to tell a
+        // wrong mirrored camera from a reflection that is merely faint.
+        if (water_reflect and water_debug_mode == 1 and reflect_tex != 0) {
+            gl.BindFramebuffer(gl.READ_FRAMEBUFFER, water_reflection.fbo);
+            gl.BindFramebuffer(gl.DRAW_FRAMEBUFFER, 0);
+            gl.BlitFramebuffer(0, 0, water_reflection.w, water_reflection.h, 0, 0, window.width, window.height, gl.COLOR_BUFFER_BIT, gl.LINEAR);
+            gl.BindFramebuffer(gl.FRAMEBUFFER, 0);
+        }
         if (show_hud) {
             q_hud.begin();
             drawHud(&hud, window.width, window.height, .{
@@ -1272,8 +1390,8 @@ pub fn main(init: std.process.Init) !void {
         const elapsed = nowNsIo(io) - window_start;
         if (elapsed >= 1_000_000_000) {
             fps_now = @as(f64, @floatFromInt(frames)) * 1e9 / @as(f64, @floatFromInt(elapsed));
-            std.debug.print("gpu passes: sky {d:.2} | terrain {d:.2} | grass {d:.2} | props {d:.2} | water {d:.2} | hud {d:.2} | shadow {d:.2}+{d:.2} ms\n", .{
-                q_sky.read(), q_terrain.read(), q_grass.read(), q_props.read(), q_water.read(), q_hud.read(),
+            std.debug.print("gpu passes: sky {d:.2} | terrain {d:.2} | grass {d:.2} | props {d:.2} | water {d:.2} | reflect {d:.2} | hud {d:.2} | shadow {d:.2}+{d:.2} ms\n", .{
+                q_sky.read(), q_terrain.read(), q_grass.read(), q_props.read(), q_water.read(), q_reflect.read(), q_hud.read(),
                 q_shadow[0].read(), q_shadow[1].read(),
             });
             std.debug.print("stream: parts {d}  dirty {d}  upd {d:.2} ms  blades {d}  slots {d}/{d}  skipped {d}  holes {d}  maxhole {d}\n", .{
