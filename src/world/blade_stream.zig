@@ -81,6 +81,9 @@ pub const Stream = struct {
     reused_slots: usize = 0,
     freed_slots: usize = 0,
     built_total: usize = 0,
+    /// Cells dropped because the instance buffer had no room for them. The field is degraded (a
+    /// bald cell) rather than the process dying, so this is the number to watch when the cap is hit.
+    skipped_cells: usize = 0,
     /// In-flight generation; awaited before the job object is reused.
     job: ?std.Io.Future(void) = null,
     job_ptr: ?*Job = null,
@@ -307,9 +310,18 @@ pub const Stream = struct {
             if (p.cx != job.cx or p.cz != job.cz) continue;
             if (!p.wanted or p.built) break;
             try p.blades.appendSlice(alloc, job.blades.items);
-            const need = self.allocSlot(p.blades.items.len) orelse {
-                p.blades.clearRetainingCapacity();
-                return error.BufferFull;
+            const need = self.allocSlot(p.blades.items.len) orelse blk: {
+                // Full: repack the live ranges once (the caller re-uploads them) and retry. If it
+                // still does not fit, drop the cell: a bald patch is recoverable, a process exit is
+                // not. `built` stops it being retried every frame.
+                self.compact(alloc, uploads) catch {};
+                break :blk self.allocSlot(p.blades.items.len) orelse {
+                    p.blades.clearRetainingCapacity();
+                    p.built = true;
+                    self.skipped_cells += 1;
+                    self.warnFull();
+                    break;
+                };
             };
             p.slot = need;
             p.has_slot = true;
@@ -320,6 +332,15 @@ pub const Stream = struct {
             break;
         }
         return true;
+    }
+
+    fn warnFull(self: *Stream) void {
+        if (self.skipped_cells != 1) return;
+        std.debug.print(
+            "blades: instance buffer full ({d} slots) - dropping cells instead of failing; " ++
+                "raise VOXEL_BLADES_CAP if this repeats\n",
+            .{self.capacity},
+        );
     }
 
     pub fn pendingCount(self: *Stream) usize {
@@ -345,10 +366,13 @@ pub const Stream = struct {
             try scatter.buildBladesCell(alloc, edits, p.cx, p.cz, &p.blades, self.activeBlockers());
             const need = self.allocSlot(p.blades.items.len) orelse blk: {
                 // Fragmented: compact the live ranges once, then try again.
-                try self.compact(alloc, uploads);
+                self.compact(alloc, uploads) catch {};
                 break :blk self.allocSlot(p.blades.items.len) orelse {
                     p.blades.clearRetainingCapacity();
-                    return error.BufferFull;
+                    p.built = true;
+                    self.skipped_cells += 1;
+                    self.warnFull();
+                    break;
                 };
             };
             p.slot = need;

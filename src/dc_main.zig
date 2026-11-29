@@ -433,7 +433,13 @@ pub fn main(init: std.process.Init) !void {
     var grass = try GrassRenderer.init();
     defer grass.deinit();
     // Blade partitions: the same stream the patch swap uses, run to completion once at startup.
-    const blade_capacity: usize = 4_000_000;
+    // 4M instances is the tuned default. VOXEL_BLADES_CAP moves it without a rebuild: a denser
+    // world needs a bigger buffer, and a too-small one now degrades (drops cells) instead of
+    // dying with error.BufferFull.
+    var blade_capacity: usize = 4_000_000;
+    if (init.environ_map.get("VOXEL_BLADES_CAP")) |raw| {
+        blade_capacity = std.fmt.parseInt(usize, std.mem.trim(u8, raw, " \t"), 10) catch blade_capacity;
+    }
     var stream = try blade_stream.Stream.init(alloc, blade_capacity);
     defer stream.deinit(alloc);
     // The blocker index is built from the props that were just placed, once per patch (not per
@@ -1245,8 +1251,8 @@ pub fn main(init: std.process.Init) !void {
                 q_sky.read(), q_terrain.read(), q_grass.read(), q_props.read(), q_water.read(), q_hud.read(),
                 q_shadow[0].read(), q_shadow[1].read(),
             });
-            std.debug.print("stream: parts {d}  dirty {d}  upd {d:.2} ms  blades {d}  slots {d}/{d}\n", .{
-                stream.liveCount(), stream_dirty, stream_update_ms, stream.liveBlades(), stream.used, blade_capacity,
+            std.debug.print("stream: parts {d}  dirty {d}  upd {d:.2} ms  blades {d}  slots {d}/{d}  skipped {d}\n", .{
+                stream.liveCount(), stream_dirty, stream_update_ms, stream.liveBlades(), stream.used, blade_capacity, stream.skipped_cells,
             });
             std.debug.print("fps {d:.1}  worst frame {d:.2} ms  verts {d}  quads {d}  pos {d:.1} {d:.1} {d:.1}  yaw {d:.3} pitch {d:.3}  {s} {s} speed {d:.0}  lodsw {d}\n", .{
                 fps_now,
