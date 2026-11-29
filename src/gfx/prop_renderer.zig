@@ -412,6 +412,16 @@ const fragment_src: [:0]const u8 =
     \\    return texture(t, p.zy).rgb * w.x + texture(t, p.xz).rgb * w.y + texture(t, p.xy).rgb * w.z;
     \\}
     \\float hash21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+    \\// Bilinear value noise on the same hash. A bare hash cell gives square steps and a pure normal
+    \\// test draws the moss boundary along one flat face; interpolating the hash is what lets the
+    \\// edge wander across a stone instead of tracing its silhouette.
+    \\float vnoise(vec2 p) {
+    \\    vec2 i = floor(p);
+    \\    vec2 f = fract(p);
+    \\    f = f * f * (3.0 - 2.0 * f);
+    \\    return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
+    \\               mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x), f.y);
+    \\}
     \\uniform float u_arm_on;
     \\uniform float u_arm_rough_scale;
     \\uniform float u_arm_rough_bias;
@@ -556,9 +566,10 @@ const fragment_src: [:0]const u8 =
     \\    vec3 moss_w = vec3(0.0);
     \\    if (u_moss_on > 0.5) {
     \\        float age = hash21(floor(v_world.xz * 0.35));
-    \\        float patch = hash21(floor(v_world.xz * 1.7) + 19.0);
-    \\        float up = clamp(n.y * 1.55 - 0.30, 0.0, 1.0);
-    \\        moss_mask = clamp((0.45 + 0.55 * age) * up * smoothstep(0.10, 0.55, patch * 0.55 + 0.35), 0.0, 1.0);
+    \\        float lv = vnoise(v_world.xz * 1.6) * 0.65 + vnoise(v_world.xz * 4.1 + 13.0) * 0.35;
+    \\        float up = clamp(n.y, 0.0, 1.0);
+    \\        float grow = 0.34 - 0.12 * age;
+    \\        moss_mask = clamp(smoothstep(grow, grow + 0.30, up + (lv - 0.5) * 0.55) * (0.55 + 0.45 * age), 0.0, 1.0);
     \\        moss_w = abs(n);
     \\        moss_w /= (moss_w.x + moss_w.y + moss_w.z + 1e-4);
     \\        vec3 mn = normalize(texture(u_moss_n, v_world.xz * 0.45).xyz * 2.0 - 1.0);
@@ -765,6 +776,9 @@ pub const PropRenderer = struct {
     moss_albedo: [3]u32 = .{ 0, 0, 0 },
     moss_ao: [3]u32 = .{ 0, 0, 0 },
     moss_nrm: u32 = 0,
+    /// VOXEL_MOSS=0 removes the layer entirely: the A/B that proves a change in a stone's colour
+    /// comes from moss and not from texture order or lighting (ADR 0058).
+    moss_on: bool = true,
     moss_sizes: [3][2]u32 = .{ .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 } },
     moss_ao_sizes: [3][2]u32 = .{ .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 } },
     moss_nrm_size: [2]u32 = .{ 0, 0 },
@@ -1282,6 +1296,7 @@ pub const PropRenderer = struct {
             self.shader.setFloat("u_arm_rough_bias", self.arm_rough_bias);
             self.shader.setFloat("u_spec_strength", self.spec_strength);
             self.shader.setFloat("u_rock_tex_enabled", 0.0);
+            self.bindMoss(); // the hero boulders are stone like any other
             gl.BindVertexArray(self.hero_mesh.vao);
             gl.DrawElementsInstanced(gl.TRIANGLES, @intCast(self.hero_mesh.index_count), gl.UNSIGNED_INT, 0, @intCast(self.hero_rock_count));
         }
@@ -1745,14 +1760,16 @@ pub const PropRenderer = struct {
     ) void {
         if (count == 0) return;
         self.begin(view_projection, eye, sun_dir, sun_colour, ambient_sky, ambient_ground, fog_colour, fog_sun, fog_density, fog_height, fog_base, time, shadow);
-        if (self.rock_glb_on) {
+        // `use_rock_texture` is what makes a draw a *stone* draw. Gating only on `rock_glb_on` here
+        // sent trees and bushes down the imported-rock branch as soon as a rock GLB was loaded,
+        // which is the second way the moss layer leaked onto foliage (ADR 0058).
+        if (use_rock_texture and self.rock_glb_on) {
             // Imported rock: sample its own diffuse + normal by UV (the shader already supports this
             // for any mesh with UVs), and leave the triplanar projection off.
             self.shader.setInt("u_albedo_tex", 3);
             gl.ActiveTexture(gl.TEXTURE3);
             gl.BindTexture(gl.TEXTURE_2D, self.rock_glb_albedo);
             self.shader.setFloat("u_albedo_on", 1.0);
-            self.shader.setFloat("u_moss_on", 1.0); // imported rock draw: this IS stone
             if (self.rock_glb_normal != 0) {
                 self.shader.setInt("u_normal_tex", 4);
                 gl.ActiveTexture(gl.TEXTURE4);
@@ -1772,7 +1789,7 @@ pub const PropRenderer = struct {
             self.shader.setFloat("u_spec_strength", self.spec_strength);
             self.shader.setFloat("u_rock_tex_enabled", 0.0);
             self.shader.setFloat("u_rock_nrm_on", 0.0);
-            self.shader.setFloat("u_moss_on", 0.0);
+            self.bindMoss(); // imported stones get moss too, not just the procedural ones
         } else if (use_rock_texture) {
             const names: [3][:0]const u8 = .{ "u_rock_tex0", "u_rock_tex1", "u_rock_tex2" };
             for (names, 0..) |name, i| {
@@ -1781,7 +1798,6 @@ pub const PropRenderer = struct {
                 gl.BindTexture(gl.TEXTURE_2D, self.rock_tex[i]);
             }
             self.shader.setFloat("u_rock_tex_enabled", 1.0);
-            self.shader.setFloat("u_moss_on", 1.0); // procedural rock draw
             // Detail normals only where the rock albedo is on: the same triplanar projection, so
             // the bump follows the same surface features the colour does (ADR 0050).
             if (!self.nrm_diag_done) {
@@ -1790,21 +1806,6 @@ pub const PropRenderer = struct {
             }
             if (self.rock_nrm_on and self.rock_nrm_tex != 0) {
                 self.shader.setInt("u_rock_nrm", 7);
-            if (self.moss_albedo[0] != 0) {
-                const moss_names = [_][:0]const u8{ "u_moss_a0", "u_moss_a1", "u_moss_a2" };
-                for (0..3) |mi| {
-                    gl.ActiveTexture(gl.TEXTURE0 + @as(u32, @intCast(9 + mi)));
-                    gl.BindTexture(gl.TEXTURE_2D, self.moss_albedo[mi]);
-                    self.shader.setInt(moss_names[mi], @intCast(9 + mi));
-                }
-                gl.ActiveTexture(gl.TEXTURE0 + 12);
-                gl.BindTexture(gl.TEXTURE_2D, self.moss_ao[1]);
-                self.shader.setInt("u_moss_ao", 12);
-                gl.ActiveTexture(gl.TEXTURE0 + 13);
-                gl.BindTexture(gl.TEXTURE_2D, self.moss_nrm);
-                self.shader.setInt("u_moss_n", 13);
-                self.shader.setFloat("u_moss_on", 1.0);
-            }
                 gl.ActiveTexture(gl.TEXTURE7);
                 gl.BindTexture(gl.TEXTURE_2D, self.rock_nrm_tex);
                 self.shader.setFloat("u_rock_nrm_on", 1.0);
@@ -1812,6 +1813,7 @@ pub const PropRenderer = struct {
             } else {
                 self.shader.setFloat("u_rock_nrm_on", 0.0);
             }
+            self.bindMoss(); // procedural rock draw
         } else {
             self.shader.setFloat("u_rock_tex_enabled", 0.0);
             self.shader.setFloat("u_rock_nrm_on", 0.0);
@@ -1866,6 +1868,29 @@ pub const PropRenderer = struct {
         self.shader.setFloat("u_arm_rough_bias", self.arm_rough_bias);
         self.shader.setFloat("u_spec_strength", self.spec_strength);
         self.shader.setFloat("u_rock_nrm_on", 0.0);
+        // The moss layer is opt-in per stone draw (bindMoss); every other prop starts without it,
+        // because a stale 1.0 here is what once painted moss onto the trees (ADR 0058).
+        self.shader.setFloat("u_moss_on", 0.0);
+    }
+
+    /// Bind the three moss albedo sets plus the shared AO and normal maps on units 9-13 and turn the
+    /// layer on. Both stone paths call this (imported GLB and procedural); it is the only place that
+    /// may set `u_moss_on` to 1, so a draw that is not stone can never inherit the layer.
+    fn bindMoss(self: *PropRenderer) void {
+        if (!self.moss_on or self.moss_albedo[0] == 0) return;
+        const names = [_][:0]const u8{ "u_moss_a0", "u_moss_a1", "u_moss_a2" };
+        for (names, 0..) |name, i| {
+            self.shader.setInt(name, 9 + @as(c_int, @intCast(i)));
+            gl.ActiveTexture(gl.TEXTURE0 + @as(u32, @intCast(9 + i)));
+            gl.BindTexture(gl.TEXTURE_2D, self.moss_albedo[i]);
+        }
+        self.shader.setInt("u_moss_ao", 12);
+        gl.ActiveTexture(gl.TEXTURE0 + 12);
+        gl.BindTexture(gl.TEXTURE_2D, self.moss_ao[1]);
+        self.shader.setInt("u_moss_n", 13);
+        gl.ActiveTexture(gl.TEXTURE0 + 13);
+        gl.BindTexture(gl.TEXTURE_2D, self.moss_nrm);
+        self.shader.setFloat("u_moss_on", 1.0);
     }
 
     fn drawLod(self: *PropRenderer, lod: usize, props: []const Prop, time: f32) void {

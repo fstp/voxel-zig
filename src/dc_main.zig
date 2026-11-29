@@ -394,6 +394,40 @@ pub fn main(init: std.process.Init) !void {
         scatter.shore.items.len,
         @as(f64, @floatFromInt(nowNsIo(io) - scatter_t0)) / 1e6,
     });
+    // VOXEL_PROP_DUMP=1 lists the largest rocks of the starting patch with their world positions.
+    // Verification poses need a boulder that is provably in frame: aiming by eye kept producing
+    // captures of grass and forest that proved nothing about the stone shader.
+    if (init.environ_map.get("VOXEL_PROP_DUMP")) |raw| {
+        if (raw.len > 0 and raw[0] == '1') {
+            std.debug.print("prop dump: {d} rocks, {d} trees, {d} bushes\n", .{ scatter.rocks.items.len, scatter.trees.items.len, scatter.bushes.items.len });
+            var shown: usize = 0;
+            var threshold: f32 = 0.0;
+            while (shown < 12) : (shown += 1) {
+                var best: ?usize = null;
+                for (scatter.rocks.items, 0..) |p, i| {
+                    if (p.scale <= threshold) continue;
+                    if (best == null or p.scale > scatter.rocks.items[best.?].scale) best = i;
+                }
+                if (best == null) break;
+                const p = scatter.rocks.items[best.?];
+                std.debug.print("  rock {d}: pos ({d:.1}, {d:.2}, {d:.1}) scale {d:.2} yaw {d:.2}\n", .{ best.?, p.pos[0], p.pos[1], p.pos[2], p.scale, p.yaw });
+                threshold = p.scale;
+                if (p.scale < 1.0) break; // smaller than a boulder: stop, the rest is scree
+            }
+            // What is actually within arm's reach of the loaded pose. A close-up pose that frames no
+            // stone at all is a bad test, not a failing shader.
+            var near: usize = 0;
+            for (scatter.rocks.items) |p| {
+                const dx = p.pos[0] - player.position.x;
+                const dz = p.pos[2] - player.position.z;
+                if (dx * dx + dz * dz < 9.0) {
+                    near += 1;
+                    std.debug.print("  near rock: pos ({d:.2}, {d:.2}, {d:.2}) scale {d:.2} rising ~{d:.2} m\n", .{ p.pos[0], p.pos[1], p.pos[2], p.scale, 0.482 * p.scale - 0.35 });
+                }
+            }
+            std.debug.print("  rocks within 3 m of the player: {d}\n", .{near});
+        }
+    }
     defer scatter.deinit(alloc);
     var grass = try GrassRenderer.init();
     defer grass.deinit();
@@ -507,6 +541,11 @@ pub fn main(init: std.process.Init) !void {
     }
     if (init.environ_map.get("VOXEL_HERO_NORMAL")) |raw| {
         if (raw.len > 0 and raw[0] == '0') props.hero_use_normal = false;
+    }
+    // ADR 0058 A/B: VOXEL_MOSS=0 draws the same stones with the layer removed. Without this the
+    // only evidence for "the moss changed that pixel" is the shader source.
+    if (init.environ_map.get("VOXEL_MOSS")) |raw| {
+        if (raw.len > 0 and raw[0] == '0') props.moss_on = false;
     }
     // ARM specular A/B and calibration: VOXEL_HERO_ARM=0 removes the term, the other two tune
     // the GGX lobe without a rebuild.
