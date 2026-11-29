@@ -293,6 +293,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("sun time {d:.3} elevation {d:.1} deg paused={s}\n", .{ sun_time, sun.elevation(), if (sun.paused) "true" else "false" });
     var cloud_shift = Vec3.init(0, 0, 0);
     var water_clock: f32 = 0;
+    var inside_warned: bool = false;
     // Height-fog coefficients: a thin layer hugging the low ground, scale height 25 m, reaching
     // ~40 % at 200 m from the eye at terrain height. Density is a tuning constant, not a physical
     // atmosphere constant (ADR 0021).
@@ -862,6 +863,21 @@ pub fn main(init: std.process.Init) !void {
         }
         std.debug.print("water: deepest {d:.1} m at ({d:.0},{d:.0})\n", .{ best_d, best_x, best_z });
     }
+    // VOXEL_DC_PROBE="x z": the field, the water depth and the mesh's height at one spot. A camera
+    // that reports empty sky below it is either inside a hill (backfaces are culled) or above a
+    // genuine hole, and this tells the two apart without another screenshot.
+    if (init.environ_map.get("VOXEL_DC_PROBE")) |raw| {
+        var it = std.mem.tokenizeAny(u8, raw, " ,");
+        const px = std.fmt.parseFloat(f32, it.next() orelse "0") catch 0;
+        const pz = std.fmt.parseFloat(f32, it.next() orelse "0") catch 0;
+        var best_mesh: f32 = -1e9;
+        for (all_verts_s) |v| {
+            if (@abs(v.pos[0] - px) < 3.0 and @abs(v.pos[2] - pz) < 3.0) best_mesh = @max(best_mesh, v.pos[1]);
+        }
+        std.debug.print("probe ({d:.1},{d:.1}): field {d:.2}  sea depth {d:.2}  mesh top within 3 m {d:.2}\n", .{
+            px, pz, dcw.heightAt(px, pz), dcw.SEA_LEVEL - dcw.heightAt(px, pz), best_mesh,
+        });
+    }
     // VOXEL_DC_TERRAIN_STATS=1: min/mean/max height and the highest point, for framing a mountain shot.
     if (init.environ_map.get("VOXEL_DC_TERRAIN_STATS") != null) {
         const px0: f32 = @floatFromInt(patch_origin * @as(i32, @intCast(CHUNK)));
@@ -1323,6 +1339,17 @@ pub fn main(init: std.process.Init) !void {
         camera.position = player.eyePosition();
         camera.yaw = player.yaw;
         camera.pitch = player.pitch;
+        // A camera under the field sees the world's back faces, which are culled, so it looks
+        // exactly like a hole in the terrain. Say so once instead of leaving the next screenshot
+        // to be misread (a pose picked by hand can easily land inside a hill).
+        if (!inside_warned and camera.position.y < dcw.heightAt(camera.position.x, camera.position.z) - 0.01) {
+            inside_warned = true;
+            std.debug.print("camera is {d:.1} m INSIDE the terrain at ({d:.0},{d:.0}) - back faces are culled, so the view reads as open sky\n", .{
+                dcw.heightAt(camera.position.x, camera.position.z) - camera.position.y,
+                camera.position.x,
+                camera.position.z,
+            });
+        }
         const vp = camera.viewProjection(aspect);
 
         // The cumulus deck drifts on the frame delta at the engine's own wind speed (0.06 units/s,

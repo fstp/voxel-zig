@@ -221,6 +221,10 @@ const fragment_src =
     \\}
     \\
     \\void main() {
+    \\    // The grid covers the whole patch, including land. Where the ground is at or above sea level
+    \\    // the plane is *under* the terrain, and the only way to see it is from inside a hill (back
+    \\    // faces are culled), where it used to paint a foam-white sheet across the view.
+    \\    if (v_depth < 0.02) discard;
     \\    float cam_dist = length(v_world - u_eye);
     \\    vec3 n = detailNormal(normalize(v_normal), v_world.xz, u_time, cam_dist);
     \\    vec3 view = normalize(u_eye - v_world);
@@ -283,9 +287,9 @@ const fragment_src =
     \\    // the whole surface and drew parallel white stripes across it, which reads as a corrugated
     \\    // sheet rather than water. Same mistake the crest foam had.
     \\    // A RIBBON, not "whiter the shallower it gets". Inverting a threshold made every fragment
-    \\    // with depth ~0 fully foamed, and the grid covers the whole patch, so any flat ground at
-    \\    // sea level turned into a sheet of white. A band that peaks around 7 cm and falls to zero
-    \\    // both at the waterline and by 30 cm keeps the foam where a shoreline actually is.
+    \\    // with depth ~0 fully foamed, and the grid carries land fragments too (they are discarded
+    \\    // above), so any ground at sea level turned into a sheet of white. A band that peaks around
+    \\    // 7 cm and falls to zero both at the waterline and by 30 cm keeps foam where a shore is.
     \\    float foam = smoothstep(0.0, 0.06, depth) * (1.0 - smoothstep(0.09, 0.30, depth));
     \\    float shore_n = vnoise(v_world.xz * 0.42 + vec2(u_time * 0.18, u_time * 0.11));
     \\    shore_n = 0.65 * shore_n + 0.35 * vnoise(v_world.xz * 1.30 - vec2(u_time * 0.22, 0.0));

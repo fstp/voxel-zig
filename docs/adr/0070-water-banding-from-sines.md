@@ -60,8 +60,8 @@ Two mistakes stacked:
 Painting one term full-screen is what turned this from a guessing game into two builds. Same lesson
 as the snow patchwork (ADR 0069).
 
-## Not fixed here
+## The "hole" under it
 
-The water grid draws over a genuine hole in the terrain mesh around (96, 150): with `VOXEL_WATER=0`
-the area is empty sky, so the plane was covering missing geometry rather than water. Pre-existing and
-separate; the foam ribbon at least stops it reading as a white field.
+The water grid draws over ground the terrain does not show from every angle — but that is not a hole
+in the mesh. The pose was 10 m inside a hill, so the culled back faces read as open sky; see ADR 0071.
+The water now discards `v_depth < 0.02`, so it no longer paints a sheet under land.
