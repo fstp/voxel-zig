@@ -521,6 +521,11 @@ pub const DcRenderer = struct {
     /// VOXEL_DEBUG_SNOW=1 paints the snow mask instead of the surface. Added while chasing the
     /// patchwork: painting one term full-screen beat every guess about which term it was.
     debug_snow: bool = false,
+    /// One-shot GL error check after the first draws. A sampler bound to a unit that already holds
+    /// a different sampler type makes the whole draw fail with GL_INVALID_OPERATION and nothing is
+    /// logged by the driver, so the surface simply never appears. Three checks at startup cost
+    /// nothing and name the fault.
+    gl_check: u8 = 3,
     shader: Shader,
     depth_shader: Shader,
     /// Two mesh sides (ADR 0042): the pending patch is uploaded into the back side across the
@@ -825,6 +830,10 @@ pub const DcRenderer = struct {
         shadow: *ShadowRenderer,
         index_count: usize,
     ) void {
+        // Drain any errors raised earlier in the frame so the check below reports THIS draw.
+        if (self.gl_check > 0) {
+            while (gl.GetError() != 0) {}
+        }
         gl.Enable(gl.DEPTH_TEST);
         gl.DepthMask(gl.TRUE);
         gl.Disable(gl.BLEND);
@@ -887,9 +896,9 @@ pub const DcRenderer = struct {
         self.shader.setFloat("u_ap_on", if (self.ap_on) 1.0 else 0.0);
         self.shader.setFloat("u_ap_far", self.ap_far);
         self.shader.setFloat2("u_screen", self.screen);
-        gl.ActiveTexture(gl.TEXTURE5);
+        gl.ActiveTexture(gl.TEXTURE16);
         gl.BindTexture(gl.TEXTURE_3D, self.ap_tex);
-        self.shader.setInt("u_aerial", 5);
+        self.shader.setInt("u_aerial", 16);
         self.shader.setFloat("u_atmosphere", if (atmosphere) 1.0 else 0.0);
         self.shader.setFloat("u_detail", detail);
         self.shader.setFloat("u_surfaces", surfaces);
@@ -898,5 +907,10 @@ pub const DcRenderer = struct {
         self.shader.setFloat("u_mud_band", mud_band);
         gl.BindVertexArray(self.vao[self.front]);
         gl.DrawElements(gl.TRIANGLES, @intCast(index_count), gl.UNSIGNED_INT, 0);
+        if (self.gl_check > 0) {
+            self.gl_check -= 1;
+            const err = gl.GetError();
+            if (err != 0) std.debug.print("GL error 0x{x} after the terrain draw\n", .{err});
+        }
     }
 };

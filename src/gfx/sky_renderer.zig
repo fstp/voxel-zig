@@ -89,9 +89,9 @@ pub const SkyRenderer = struct {
         self.shader.setFloat("u_use_lut", if (self.use_lut) 1.0 else 0.0);
         self.shader.setFloat("u_lut_scale", self.lut_scale);
         self.shader.setVec3("u_range_colour", .{ self.range_colour.x, self.range_colour.y, self.range_colour.z });
-        gl.ActiveTexture(gl.TEXTURE6);
+        gl.ActiveTexture(gl.TEXTURE17);
         gl.BindTexture(gl.TEXTURE_2D, self.lut_tex);
-        self.shader.setInt("u_sky_lut", 6);
+        self.shader.setInt("u_sky_lut", 17);
         // Stars only once the sun is well down; smoothstep keeps the fade clean.
         const elevation = sun.elevation();
         self.shader.setFloat("u_stars", 1.0 - smoothstep(-8.0, -2.0, elevation));

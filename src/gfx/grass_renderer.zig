@@ -374,9 +374,9 @@ pub const GrassRenderer = struct {
         self.shader.setFloat("u_ap_on", if (self.ap_on) 1.0 else 0.0);
         self.shader.setFloat("u_ap_far", self.ap_far);
         self.shader.setFloat2("u_screen", self.screen);
-        gl.ActiveTexture(gl.TEXTURE5);
+        gl.ActiveTexture(gl.TEXTURE16);
         gl.BindTexture(gl.TEXTURE_3D, self.ap_tex);
-        self.shader.setInt("u_aerial", 5);
+        self.shader.setInt("u_aerial", 16);
         self.shader.setFloat("u_time", time);
         self.shader.setFloat("u_anim_cutoff", self.animation_cutoff);
         self.shader.setFloat("u_anim_fade", self.animation_fade);

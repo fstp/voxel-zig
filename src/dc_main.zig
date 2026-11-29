@@ -315,6 +315,7 @@ pub fn main(init: std.process.Init) !void {
     var inside_warned: bool = false;
     var vp_inv_warned: bool = false;
     var ap_debug_done: bool = false;
+    var atmos_print_done: bool = false;
     // Height-fog coefficients: a thin layer hugging the low ground, scale height 25 m, reaching
     // ~40 % at 200 m from the eye at terrain height. Density is a tuning constant, not a physical
     // atmosphere constant (ADR 0021).
@@ -1433,21 +1434,55 @@ pub fn main(init: std.process.Init) !void {
                 hor[1] += c[1] * 0.25;
                 hor[2] += c[2] * 0.25;
             }
-            // radiance() returns display space, like the sky pass. The lighting is linear, so it has
-            // to be converted or the SH comes out ~3x too bright and the terrain blows to white.
+            // radiance() returns display space, the same space the sky pass draws in; lighting is
+            // linear, so convert first.
             const to_lin = struct {
                 fn f(x: f32) f32 {
                     return std.math.pow(f32, @max(x, 0.0), 2.2);
                 }
             }.f;
-            const zen_v = Vec3.init(to_lin(zen[0]), to_lin(zen[1]), to_lin(zen[2]));
-            const hor_v = Vec3.init(to_lin(hor[0]), to_lin(hor[1]), to_lin(hor[2]));
-            // The model returns display-space radiance, which is brighter than the ramp's linear
-            // ambient; these fractions put the ground bounce where the ramp path had it.
-            lighting.ambient_sky = zen_v.scale(0.22).add(hor_v.scale(0.10));
-            lighting.ambient_ground = hor_v.scale(0.10);
-            sky_sh = sun_mod.skyShFromColours(zen_v, hor_v);
+            const zen_lin = Vec3.init(to_lin(zen[0]), to_lin(zen[1]), to_lin(zen[2]));
+            const hor_lin = Vec3.init(to_lin(hor[0]), to_lin(hor[1]), to_lin(hor[2]));
+
+            // EXPOSURE. The compressed atmosphere is much brighter than the hand-authored ramp
+            // (horizon 0.62 linear against 0.06), and feeding that raw made sh0 2.2/4.8/6.4: every
+            // surface lit through the sky SH - terrain, trees, rocks - blew to white and read as
+            // "the ground is gone" while grass and water, which do not use the SH, stayed normal.
+            // The model keeps the hue and the sun dependence; the ramp keeps the exposure, by
+            // matching the DC term of the two SH projections per channel.
+            const model_sh = sun_mod.skyShFromColours(zen_lin, hor_lin);
+            const scale_ch = struct {
+                fn f(ramp_c: f32, model_c: f32) f32 {
+                    return std.math.clamp(ramp_c / @max(model_c, 1e-4), 0.02, 2.0);
+                }
+            }.f;
+            const ex = Vec3.init(
+                scale_ch(sky_sh.c[0].x, model_sh.c[0].x),
+                scale_ch(sky_sh.c[0].y, model_sh.c[0].y),
+                scale_ch(sky_sh.c[0].z, model_sh.c[0].z),
+            );
+            const zen_v = Vec3.init(zen_lin.x * ex.x, zen_lin.y * ex.y, zen_lin.z * ex.z);
+            const hor_v = Vec3.init(hor_lin.x * ex.x, hor_lin.y * ex.y, hor_lin.z * ex.z);
+            var scaled_sh = model_sh;
+            inline for (0..9) |i| {
+                scaled_sh.c[i] = Vec3.init(
+                    model_sh.c[i].x * ex.x,
+                    model_sh.c[i].y * ex.y,
+                    model_sh.c[i].z * ex.z,
+                );
+            }
+            sky_sh = scaled_sh;
+            lighting.ambient_sky = zen_v.scale(0.30);
+            lighting.ambient_ground = hor_v.scale(0.15);
             sky.range_colour = Vec3.init(hor[0], hor[1], hor[2]);
+            if (!atmos_print_done) {
+                atmos_print_done = true;
+                std.debug.print("atmos: zen ({d:.3},{d:.3},{d:.3}) hor ({d:.3},{d:.3},{d:.3}) amb_sky ({d:.3},{d:.3},{d:.3}) sh0 ({d:.3},{d:.3},{d:.3})\n", .{
+                    zen_v.x, zen_v.y, zen_v.z, hor_v.x, hor_v.y, hor_v.z,
+                    lighting.ambient_sky.x, lighting.ambient_sky.y, lighting.ambient_sky.z,
+                    sky_sh.c[0].x, sky_sh.c[0].y, sky_sh.c[0].z,
+                });
+            }
         }
         // Water streams a bounded slice per frame while a patch is pending: the swap frame used to
         // submit the whole grid at once, which cost 4-5 ms of CPU wait (ADR 0057).

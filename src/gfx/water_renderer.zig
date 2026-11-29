@@ -546,14 +546,14 @@ pub const WaterRenderer = struct {
         self.shader.setFloat("u_ap_on", if (self.ap_on) 1.0 else 0.0);
         self.shader.setFloat("u_sky_lut_on", if (self.sky_lut_on) 1.0 else 0.0);
         self.shader.setFloat("u_lut_scale", self.lut_scale);
-        gl.ActiveTexture(gl.TEXTURE7);
+        gl.ActiveTexture(gl.TEXTURE17);
         gl.BindTexture(gl.TEXTURE_2D, self.sky_lut_tex);
-        self.shader.setInt("u_sky_lut", 7);
+        self.shader.setInt("u_sky_lut", 17);
         self.shader.setFloat("u_ap_far", self.ap_far);
         self.shader.setFloat2("u_screen", self.screen);
-        gl.ActiveTexture(gl.TEXTURE5);
+        gl.ActiveTexture(gl.TEXTURE16);
         gl.BindTexture(gl.TEXTURE_3D, self.ap_tex);
-        self.shader.setInt("u_aerial", 5);
+        self.shader.setInt("u_aerial", 16);
         self.shader.setFloat("u_time", time);
         self.shader.setVec3("u_zenith", .{ zenith.x, zenith.y, zenith.z });
         self.shader.setVec3("u_horizon", .{ horizon.x, horizon.y, horizon.z });
