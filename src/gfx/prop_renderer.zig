@@ -420,6 +420,8 @@ const fragment_src: [:0]const u8 =
     \\uniform sampler2D u_moss_ao;
     \\uniform sampler2D u_moss_n;
     \\uniform float u_moss_on;
+    \\uniform float u_alpha_test;
+    \\uniform float u_alpha_cut;
     \\// Moss layer (ADR 0058). Triplanar because rock UVs are either absent (procedural) or a
     \\// Atlas wrap from the GLB; world-space projection keeps the moss from stretching or swimming
     \\// as the player moves.
@@ -567,6 +569,7 @@ const fragment_src: [:0]const u8 =
     \\    return u_sun_colour * (spec * u_spec_strength * shadow);
     \\}
     \\void main() {
+    \\    if (u_alpha_test > 0.5 && texture(u_albedo_tex, v_uv).a < u_alpha_cut) discard;
     \\    vec3 n = normalize(v_nrm);
     \\    if (!gl_FrontFacing) n = -n;
     \\    // Detail normals must be applied BEFORE ndl/amb/shadow are derived from n; putting this
@@ -636,7 +639,14 @@ const fragment_src: [:0]const u8 =
 
 const depth_fragment_src: [:0]const u8 =
     \\#version 330 core
-    \\void main() {}
+    \\in vec2 v_uv;
+    \\uniform sampler2D u_albedo_tex;
+    \\uniform float u_alpha_test;
+    \\uniform float u_alpha_cut;
+    \\void main() {
+    \\    // Leaf cards must cut out in the shadow pass too, or every hero tree casts a solid slab.
+    \\    if (u_alpha_test > 0.5 && texture(u_albedo_tex, v_uv).a < u_alpha_cut) discard;
+    \\}
 ;
 
 const bake_vertex_src: [:0]const u8 =
@@ -781,6 +791,25 @@ pub const PropRenderer = struct {
     hero_rock_count: usize = 0,
     hero_sel_valid: bool = false,
     hero_sel_eye: Vec3 = Vec3.init(0, 0, 0),
+    /// Hero trees (task 15.6): bark and leaf cards are two meshes out of one Modular Tree scene,
+    /// drawn with one instance buffer because they share origin, scale and pivot. The leaf atlas is
+    /// sampled with u_alpha_test, so leaves cut out instead of drawing as quads.
+    hero_tree_bark: Mesh = .{},
+    hero_tree_leaf: Mesh = .{},
+    hero_tree_leaf_tex: u32 = 0,
+    hero_tree_leaf_size: [2]u32 = .{ 0, 0 },
+    hero_tree_instances: u32 = 0,
+    hero_tree_ready: bool = false,
+    hero_tree_count: usize = 0,
+    hero_tree_idx: [HERO_TREES]usize = undefined,
+    hero_tree_sel_valid: bool = false,
+    hero_tree_sel_eye: Vec3 = Vec3.init(0, 0, 0),
+    hero_tree_bark_tris: usize = 0,
+    hero_tree_leaf_tris: usize = 0,
+    /// Metres. `HERO_TREE_DISTANCE` unless VOXEL_HERO_TREE_DISTANCE moves it, which is how the
+    /// cutoff can be put in the middle of one frame (hero trees at 11 m next to procedural ones at
+    /// 13 m) instead of relying on a walk-through to show the swap.
+    hero_tree_distance: f32 = HERO_TREE_DISTANCE,
     albedo_tex: u32 = 0,
     normal_tex: u32 = 0,
     /// Packed ARM map of the hero GLB on texture unit 8. Roughness in G; only sampled when
@@ -943,6 +972,10 @@ pub const PropRenderer = struct {
         self.clearAggregates();
         if (self.hero_mesh.vao != 0) destroyMesh(&self.hero_mesh);
         if (self.hero_instances != 0) gl.DeleteBuffers(1, @ptrCast(&self.hero_instances));
+        if (self.hero_tree_bark.vao != 0) destroyMesh(&self.hero_tree_bark);
+        if (self.hero_tree_leaf.vao != 0) destroyMesh(&self.hero_tree_leaf);
+        if (self.hero_tree_instances != 0) gl.DeleteBuffers(1, @ptrCast(&self.hero_tree_instances));
+        if (self.hero_tree_leaf_tex != 0) gl.DeleteTextures(1, @ptrCast(&self.hero_tree_leaf_tex));
         if (self.albedo_tex != 0) gl.DeleteTextures(1, @ptrCast(&self.albedo_tex));
         if (self.normal_tex != 0) gl.DeleteTextures(1, @ptrCast(&self.normal_tex));
         if (self.arm_tex != 0) gl.DeleteTextures(1, @ptrCast(&self.arm_tex));
@@ -1171,12 +1204,235 @@ pub const PropRenderer = struct {
         return tris;
     }
 
+    /// Hero trees (task 15.6): bark and leaf cards generated from one Modular Tree scene by
+    /// `tools/tree_gen/gen_tree.py`, exported as two GLBs because the importer carries one texture
+    /// set per file. Both come out of the same scene, so one scale factor (from the bark bounding
+    /// box) and one base offset put them back together, and the leaves stay on their branches.
+    ///
+    /// Bark keeps the palette's bark colour: its polygons are far too small for a tiling bark map
+    /// to read at 5-30 m and the procedural trees next to it are flat-coloured too. Leaves carry
+    /// their own RGBA atlas on unit 3 and are drawn with `u_alpha_test`, which is what makes a card
+    /// read as foliage rather than a quad. Returns bark + leaf triangles.
+    pub fn loadHeroTreeGlb(
+        self: *PropRenderer,
+        alloc: std.mem.Allocator,
+        io: std.Io,
+        bark_path: []const u8,
+        leaf_path: []const u8,
+        target_height: f32,
+    ) !usize {
+        var bark_glb = try glb.loadFile(alloc, io, bark_path, 2.2);
+        defer bark_glb.deinit(alloc);
+        if (bark_glb.verts.items.len == 0) return error.EmptyGlb;
+        var leaf_glb = try glb.loadFile(alloc, io, leaf_path, 2.2);
+        defer leaf_glb.deinit(alloc);
+        if (leaf_glb.verts.items.len == 0) return error.EmptyGlb;
+
+        var lo_y: f32 = std.math.floatMax(f32);
+        var hi_y: f32 = -std.math.floatMax(f32);
+        for (bark_glb.verts.items) |v| {
+            lo_y = @min(lo_y, v.pos[1]);
+            hi_y = @max(hi_y, v.pos[1]);
+        }
+        const scale = if (hi_y - lo_y > 1e-4) target_height / (hi_y - lo_y) else 1.0;
+
+        // Foliage starts at the lowest leaf vertex: bark above that line sways with the cards, so a
+        // branch and the leaves on it never separate.
+        var foliage_lo: f32 = std.math.floatMax(f32);
+        for (leaf_glb.verts.items) |v| foliage_lo = @min(foliage_lo, v.pos[1]);
+        if (foliage_lo == std.math.floatMax(f32)) foliage_lo = lo_y + (hi_y - lo_y) * 0.25;
+        const pivot_y = (foliage_lo - lo_y) * scale;
+
+        var bark_md = MeshData{};
+        errdefer bark_md.deinit(alloc);
+        try bark_md.verts.ensureTotalCapacity(alloc, bark_glb.verts.items.len);
+        for (bark_glb.verts.items) |v| {
+            const name = bark_glb.materialName(v.mat);
+            const wind = windForVertex(v.pos[1] >= foliage_lo, v.pos[1], foliage_lo, hi_y, pivot_y);
+            bark_md.verts.appendAssumeCapacity(.{
+                .pos = .{ v.pos[0] * scale, (v.pos[1] - lo_y) * scale, v.pos[2] * scale },
+                .nrm = v.nrm,
+                .col = palette.mapLinear(name, v.col),
+                .rigid = wind.rigid,
+                .pivot = wind.pivot,
+                .uv = v.uv,
+            });
+        }
+        try bark_md.idx.appendSlice(alloc, bark_glb.idx.items);
+
+        var leaf_md = MeshData{};
+        errdefer leaf_md.deinit(alloc);
+        try leaf_md.verts.ensureTotalCapacity(alloc, leaf_glb.verts.items.len);
+        for (leaf_glb.verts.items) |v| {
+            const wind = windForVertex(true, v.pos[1], foliage_lo, hi_y, pivot_y);
+            leaf_md.verts.appendAssumeCapacity(.{
+                .pos = .{ v.pos[0] * scale, (v.pos[1] - lo_y) * scale, v.pos[2] * scale },
+                .nrm = v.nrm,
+                // White: the atlas is the albedo. A palette colour here would tint the leaves twice.
+                .col = .{ 1.0, 1.0, 1.0 },
+                .rigid = 1.0,
+                .pivot = wind.pivot,
+                .uv = v.uv,
+            });
+        }
+        try leaf_md.idx.appendSlice(alloc, leaf_glb.idx.items);
+
+        if (self.hero_tree_instances == 0) gl.GenBuffers(1, @ptrCast(&self.hero_tree_instances));
+        if (self.hero_tree_bark.vao != 0) destroyMesh(&self.hero_tree_bark);
+        if (self.hero_tree_leaf.vao != 0) destroyMesh(&self.hero_tree_leaf);
+        self.hero_tree_bark = try uploadMesh(alloc, &bark_md, self.hero_tree_instances);
+        self.hero_tree_leaf = try uploadMesh(alloc, &leaf_md, self.hero_tree_instances);
+
+        stb.stbi_set_flip_vertically_on_load(0);
+        if (leaf_glb.albedo) |img| {
+            self.hero_tree_leaf_tex = try uploadEncodedTexture(img.bytes, gl.SRGB8_ALPHA8, &self.hero_tree_leaf_size);
+        }
+        gl.BindTexture(gl.TEXTURE_2D, 0);
+        self.hero_tree_bark_tris = bark_md.idx.items.len / 3;
+        self.hero_tree_leaf_tris = leaf_md.idx.items.len / 3;
+        self.hero_tree_ready = true;
+        self.hero_tree_sel_valid = false;
+        std.debug.print(
+            "hero trees: {s} + {s}: {d} bark tris, {d} leaf tris, {d:.2} m tall (scale {d:.3}), leaf atlas {s} {d}x{d}, sway above {d:.2} m\n",
+            .{
+                bark_path, leaf_path,
+                self.hero_tree_bark_tris, self.hero_tree_leaf_tris,
+                target_height, scale,
+                if (self.hero_tree_leaf_tex != 0) "yes" else "no",
+                self.hero_tree_leaf_size[0], self.hero_tree_leaf_size[1],
+                pivot_y,
+            },
+        );
+        return self.hero_tree_bark_tris + self.hero_tree_leaf_tris;
+    }
+
+    /// True when this scatter index is currently drawn from the imported hero mesh, so the LOD
+    /// partition and the shadow pass must skip it.
+    fn isHeroTree(self: *const PropRenderer, index: usize) bool {
+        for (self.hero_tree_idx[0..self.hero_tree_count]) |h| {
+            if (h == index) return true;
+        }
+        return false;
+    }
+
+    /// Promotes the nearest HERO_TREES scatter trees inside HERO_TREE_DISTANCE to the imported
+    /// bark+leaf meshes. Distance only, no "in front of the eye" test: a tree behind the camera is
+    /// frustum-culled anyway and 20 slots are cheap to waste. Cached on the eye position so a static
+    /// pose uploads once and a moving camera re-splits every 3 m.
+    fn updateHeroTreeSelection(self: *PropRenderer, trees: []const Prop, eye: Vec3) void {
+        if (!self.hero_tree_ready) return;
+        if (self.hero_tree_sel_valid) {
+            const dx = eye.x - self.hero_tree_sel_eye.x;
+            const dz = eye.z - self.hero_tree_sel_eye.z;
+            if (dx * dx + dz * dz < 9.0) return;
+        }
+        const max_d2 = self.hero_tree_distance * self.hero_tree_distance;
+        var chosen: [HERO_TREES]usize = undefined;
+        var dist2: [HERO_TREES]f32 = undefined;
+        var n: usize = 0;
+        for (trees, 0..) |t, i| {
+            const dx = t.pos[0] - eye.x;
+            const dz = t.pos[2] - eye.z;
+            const d2 = dx * dx + dz * dz;
+            if (d2 > max_d2) continue;
+            if (n == HERO_TREES and d2 >= dist2[HERO_TREES - 1]) continue;
+            var slot: usize = if (n < HERO_TREES) n else HERO_TREES - 1;
+            while (slot > 0 and dist2[slot - 1] > d2) : (slot -= 1) {
+                chosen[slot] = chosen[slot - 1];
+                dist2[slot] = dist2[slot - 1];
+            }
+            chosen[slot] = i;
+            dist2[slot] = d2;
+            if (n < HERO_TREES) n += 1;
+        }
+
+        var instances: [HERO_TREES]Prop = undefined;
+        for (chosen[0..n], 0..) |ti, k| {
+            const t = trees[ti];
+            // Same scale and yaw the scatter gave the procedural tree, or the hero would change
+            // size as it crossed the cutoff (the rock tier's lesson, ADR 0058). tint 0.4444 is the
+            // vertex shader's neutral (0.80 + 0.45 * tint == 1.0).
+            instances[k] = .{ .pos = t.pos, .yaw = t.yaw, .scale = t.scale, .tint = 0.4444 };
+            self.hero_tree_idx[k] = ti;
+        }
+        self.hero_tree_count = n;
+        if (n > 0) {
+            gl.BindBuffer(gl.ARRAY_BUFFER, self.hero_tree_instances);
+            gl.BufferData(gl.ARRAY_BUFFER, @intCast(n * @sizeOf(Prop)), &instances, gl.STATIC_DRAW);
+        }
+        self.hero_tree_sel_eye = eye;
+        self.hero_tree_sel_valid = true;
+        if (n > 0) {
+            std.debug.print("hero trees: {d} nearest within {d:.0} m ({d:.1}..{d:.1} m) on the imported mesh, {d} trees keep the procedural LODs\n", .{
+                n,             self.hero_tree_distance,
+                @sqrt(dist2[0]), @sqrt(dist2[n - 1]),
+                trees.len - n,
+            });
+        }
+    }
+
+    /// Draws the hero tier with the prop shader `begin()` already bound: bark through the palette,
+    /// leaves through their atlas with the alpha test on. Leaves draw after bark so their depth test
+    /// rejects anything already hidden, and their transparent pixels never reach the depth buffer.
+    fn drawHeroTrees(self: *PropRenderer) void {
+        if (!self.hero_tree_ready or self.hero_tree_count == 0) return;
+        gl.BindBuffer(gl.ARRAY_BUFFER, self.hero_tree_instances);
+        gl.BindVertexArray(self.hero_tree_bark.vao);
+        gl.DrawElementsInstanced(gl.TRIANGLES, @intCast(self.hero_tree_bark.index_count), gl.UNSIGNED_INT, 0, @intCast(self.hero_tree_count));
+        if (self.hero_tree_leaf_tex == 0) return;
+        self.shader.setInt("u_albedo_tex", 3);
+        gl.ActiveTexture(gl.TEXTURE3);
+        gl.BindTexture(gl.TEXTURE_2D, self.hero_tree_leaf_tex);
+        self.shader.setFloat("u_albedo_on", 1.0);
+        self.shader.setFloat("u_alpha_test", 1.0);
+        self.shader.setFloat("u_alpha_cut", 0.5);
+        gl.BindVertexArray(self.hero_tree_leaf.vao);
+        gl.DrawElementsInstanced(gl.TRIANGLES, @intCast(self.hero_tree_leaf.index_count), gl.UNSIGNED_INT, 0, @intCast(self.hero_tree_count));
+        self.shader.setFloat("u_albedo_on", 0.0);
+        self.shader.setFloat("u_alpha_test", 0.0);
+    }
+
+    /// Shadow pass for the hero tier. The depth fragment shader runs the same alpha test, so the
+    /// cards cast a canopy shadow instead of a solid slab from each card.
+    fn drawHeroTreesDepth(self: *PropRenderer, view_projection: Mat4, time: f32, eye: Vec3) void {
+        if (!self.hero_tree_ready or self.hero_tree_count == 0) return;
+        self.depth_shader.use();
+        self.depth_shader.setMat4("u_view_proj", view_projection.m);
+        self.depth_shader.setFloat("u_time", time);
+        self.depth_shader.setVec3("u_eye", .{ eye.x, eye.y, eye.z });
+        self.depth_shader.setFloat("u_anim_cutoff", self.animation_cutoff);
+        self.depth_shader.setFloat("u_anim_fade", self.animation_fade);
+        gl.Enable(gl.DEPTH_TEST);
+        gl.DepthMask(gl.TRUE);
+        gl.Disable(gl.BLEND);
+        gl.Disable(gl.CULL_FACE);
+        gl.BindBuffer(gl.ARRAY_BUFFER, self.hero_tree_instances);
+        gl.BindVertexArray(self.hero_tree_bark.vao);
+        gl.DrawElementsInstanced(gl.TRIANGLES, @intCast(self.hero_tree_bark.index_count), gl.UNSIGNED_INT, 0, @intCast(self.hero_tree_count));
+        if (self.hero_tree_leaf_tex == 0) return;
+        self.depth_shader.setInt("u_albedo_tex", 3);
+        gl.ActiveTexture(gl.TEXTURE3);
+        gl.BindTexture(gl.TEXTURE_2D, self.hero_tree_leaf_tex);
+        self.depth_shader.setFloat("u_alpha_test", 1.0);
+        self.depth_shader.setFloat("u_alpha_cut", 0.5);
+        gl.BindVertexArray(self.hero_tree_leaf.vao);
+        gl.DrawElementsInstanced(gl.TRIANGLES, @intCast(self.hero_tree_leaf.index_count), gl.UNSIGNED_INT, 0, @intCast(self.hero_tree_count));
+        self.depth_shader.setFloat("u_alpha_test", 0.0);
+    }
+
     /// Imported near-rocks. The full-resolution Poly Haven rock is 3,304 triangles, so the budget is
     /// a distance rule rather than "the nearest N": 96 of them is ~317k triangles, which the props
     /// pass only pays for in the ring that is close enough to tell the difference (ADR 0052).
     pub const HERO_ROCKS: usize = 34;
     /// Metres. Rocks beyond this keep the procedural mesh regardless of how many slots are free.
     pub const HERO_DISTANCE: f32 = 22.0;
+
+    /// Hero trees (task 15.6). The imported bark is ~42k triangles, so unlike the rocks this is a
+    /// slot count first: 20 trees is ~840k bark plus ~190k leaf triangles, which the props pass
+    /// pays only for the ring where a leaf card is wider than a few pixels.
+    pub const HERO_TREES: usize = 20;
+    /// Metres. Beyond this a tree keeps the procedural mesh even if slots are free.
+    pub const HERO_TREE_DISTANCE: f32 = 32.0;
 
     /// Promotes the HERO_ROCKS scatter rocks nearest the eye (and in front of it) to the imported
     /// mesh and leaves every other rock on the procedural path, reusing the rock instance buffer
@@ -1465,7 +1721,8 @@ pub const PropRenderer = struct {
         const cutoff2 = self.aggregate_distance * self.aggregate_distance;
         var near: [MAX_TREE_STATE]Prop = undefined;
         var near_count: usize = 0;
-        for (trees) |t| {
+        for (trees, 0..) |t, i| {
+            if (self.isHeroTree(i)) continue; // drawn by drawHeroTreesDepth with its alpha test
             const dx = t.pos[0] - self.aggregate_center_x;
             const dz = t.pos[2] - self.aggregate_center_z;
             if (dx * dx + dz * dz > cutoff2) continue;
@@ -1478,6 +1735,7 @@ pub const PropRenderer = struct {
             gl.BufferData(gl.ARRAY_BUFFER, @intCast(near_count * @sizeOf(Prop)), &near, gl.STATIC_DRAW);
             self.drawDepthMesh(self.assets.get(.tree_lod0), self.tree_instances[0], near_count, view_projection, time, eye);
         }
+        self.drawHeroTreesDepth(view_projection, time, eye);
         for (self.aggregates[0..self.aggregate_count]) |*a| {
             self.drawDepthMesh(&a.mesh, a.instance_vbo, 1, view_projection, time, eye);
         }
@@ -1540,6 +1798,7 @@ pub const PropRenderer = struct {
         trees: []const Prop,
     ) void {
         if (trees.len == 0) return;
+        self.updateHeroTreeSelection(trees, eye);
         var l0: [MAX_PER_LOD]Prop = undefined;
         var l1: [MAX_PER_LOD]Prop = undefined;
         var l2: [MAX_PER_LOD]Prop = undefined;
@@ -1548,6 +1807,7 @@ pub const PropRenderer = struct {
         var n2: usize = 0;
         const cutoff2 = self.aggregate_distance * self.aggregate_distance;
         for (trees, 0..) |t, i| {
+            if (self.isHeroTree(i)) continue; // drawn from the imported bark+leaf meshes below
             const adx = t.pos[0] - self.aggregate_center_x;
             const adz = t.pos[2] - self.aggregate_center_z;
             if (adx * adx + adz * adz > cutoff2) continue; // represented by an aggregate cell
@@ -1584,8 +1844,9 @@ pub const PropRenderer = struct {
         self.drawLod(0, l0[0..n0], time);
         self.drawLod(1, l1[0..n1], time);
         self.drawLod(2, l2[0..n2], time);
+        self.drawHeroTrees();
 
-        self.last_tree_instances = n0 + n1 + n2;
+        self.last_tree_instances = n0 + n1 + n2 + self.hero_tree_count;
         self.last_lod_counts = .{ n0, n1, n2, 0 };
         self.last_aggregate_instances = 0;
         // One merged aggregate now; the loop stays so a future split needs no call-site change.
@@ -1875,6 +2136,9 @@ pub const PropRenderer = struct {
         self.shader.setFloat("u_albedo_on", 0.0);
         self.shader.setFloat("u_normal_on", 0.0);
         self.shader.setFloat("u_arm_on", 0.0);
+        // Alpha test belongs to the hero-tree leaf draw only; every other draw starts without it.
+        self.shader.setFloat("u_alpha_test", 0.0);
+        self.shader.setFloat("u_alpha_cut", 0.5);
         self.shader.setFloat("u_arm_rough_scale", self.arm_rough_scale);
         self.shader.setFloat("u_arm_rough_bias", self.arm_rough_bias);
         self.shader.setFloat("u_spec_strength", self.spec_strength);

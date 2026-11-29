@@ -545,6 +545,23 @@ pub fn main(init: std.process.Init) !void {
     if (init.environ_map.get("VOXEL_HERO_NORMAL")) |raw| {
         if (raw.len > 0 and raw[0] == '0') props.hero_use_normal = false;
     }
+    // Task 15.6: the near trees come from Modular Tree (tools/tree_gen/gen_tree.py) as a bark mesh
+    // plus an alpha-tested leaf-card mesh. Both default to the committed assets; VOXEL_HERO_TREE=""
+    // turns the tier off and VOXEL_HERO_TREE_BARK/_LEAVES point it at another pair.
+    const hero_tree_bark: []const u8 = init.environ_map.get("VOXEL_HERO_TREE_BARK") orelse "assets/trees/pine_hero_bark.glb";
+    const hero_tree_leaf: []const u8 = init.environ_map.get("VOXEL_HERO_TREE_LEAVES") orelse "assets/trees/pine_hero_leaves.glb";
+    const hero_tree_on = if (init.environ_map.get("VOXEL_HERO_TREE")) |raw| !(raw.len > 0 and raw[0] == '0') else true;
+    if (hero_tree_on and hero_tree_bark.len > 0 and hero_tree_leaf.len > 0) {
+        const tris = props.loadHeroTreeGlb(alloc, io, hero_tree_bark, hero_tree_leaf, 6.5) catch |err| blk: {
+            std.debug.print("hero trees: failed to load {s} + {s} ({s}); procedural trees kept\n", .{ hero_tree_bark, hero_tree_leaf, @errorName(err) });
+            break :blk 0;
+        };
+        if (tris > 0) std.debug.print("hero trees: {d} triangles across bark+leaves, scaled to 6.5 m\n", .{tris});
+    }
+    // Diagnostic: move the hero cutoff, so the swap can be put in the middle of one frame.
+    if (init.environ_map.get("VOXEL_HERO_TREE_DISTANCE")) |raw| {
+        props.hero_tree_distance = std.fmt.parseFloat(f32, std.mem.trim(u8, raw, " \t")) catch props.hero_tree_distance;
+    }
     // ADR 0058 A/B: VOXEL_MOSS=0 draws the same stones with the layer removed. Without this the
     // only evidence for "the moss changed that pixel" is the shader source.
     if (init.environ_map.get("VOXEL_MOSS")) |raw| {
