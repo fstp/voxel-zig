@@ -88,6 +88,7 @@ pub const SkyRenderer = struct {
         self.shader.setFloat("u_clouds", if (clouds_enabled) 1.0 else 0.0);
         self.shader.setFloat("u_cloud_coverage", 0.43);
         self.shader.setInt("u_cloud_steps", self.cloud_steps);
+        self.shader.setFloat("u_time_clouds", cloud_shift.x * 16.0 + cloud_shift.z * 40.0);
         self.shader.setVec3("u_cloud_shift", .{ cloud_shift.x, cloud_shift.y, cloud_shift.z });
         self.shader.setFloat("u_cloud_bottom", 380.0);
         self.shader.setFloat("u_cloud_top", 700.0);

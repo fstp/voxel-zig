@@ -96,6 +96,7 @@ const fragment_src: [:0]const u8 =
     \\uniform sampler2D u_snow_tex1; // clean deep snow
     \\uniform sampler2D u_snow_tex2; // patchy snow and grass
     \\uniform float u_snow_enabled;
+    \\uniform float u_debug_snow;   // 1 = paint the snow mask (diagnostic)
     \\uniform sampler2D u_shore_tex0; // dry dirt
     \\uniform sampler2D u_shore_tex1; // rippled sand
     \\uniform sampler2D u_shore_tex2; // cracked wet mud
@@ -330,12 +331,15 @@ const fragment_src: [:0]const u8 =
     \\    float view_dist = length(v_pos - u_eye);
     \\    float fine_fade = 1.0 - smoothstep(20.0, 70.0, view_dist);
     \\    if (u_detail > 0.5) {
-    \\        vec4 o1 = noised(v_pos * 2.20);              // ~0.45 m grain
-    \\        vec4 o2 = noised(v_pos * 0.35 + 11.0);       // ~2.9 m patches
-    \\        float w1 = 0.55 * fine_fade;
+    \\        // 2.2/m is ~0.45 m of grain, and its noise lattice is what the camera resolves as a
+    \\        // patchwork when it looks down a slope: the cells are ~9 lattice units across, which
+    \\        // lined up with the vertex grid. Finer grain, and it fades much sooner.
+    \\        vec4 o1 = noised(v_pos * 5.80);              // ~0.17 m grain
+    \\        vec4 o2 = noised(v_pos * 0.21 + 11.0);       // ~4.8 m patches
+    \\        float w1 = 0.30 * fine_fade;
     \\        float w2 = 0.45;
     \\        detail = (o1.x * w1 + o2.x * w2) / (w1 + w2);
-    \\        grad = o1.yzw * (w1 * 2.20) + o2.yzw * (w2 * 0.35);
+    \\        grad = o1.yzw * (w1 * 5.80) + o2.yzw * (w2 * 0.21);
     \\    }
     \\
     \\    // Bump without a normal map: surface normal plus a scaled noise gradient, IQ's form.
@@ -363,14 +367,20 @@ const fragment_src: [:0]const u8 =
     \\        float snow_h = u_snow_line - 3.0 + warp * 8.0;
     \\        float alt = smoothstep(snow_h, snow_h + 9.0, v_pos.y);
     \\        alt = max(alt, smoothstep(u_snow_line + 14.0, u_snow_line + 30.0, v_pos.y + warp * 3.0));
-    \\        float snow_slope = 1.0 - smoothstep(0.36, 0.66, slope);
+    \\        // A WIDE slope transition, not a hard one. With smoothstep(0.36, 0.66) the mask crossed
+    \\        // 0..1 inside a couple of metres on a bumpy normal, so the slope shading under it printed
+    \\        // as a field of dark scallops once the camera looked down a face. Snow either lies or it
+    \\        // does not; the transition should be broad enough that the normal's own variation moves
+    \\        // the mask by a fraction, not by all of it.
+    \\        float snow_slope = 1.0 - smoothstep(0.30, 0.95, slope);
     \\        snow = alt * snow_slope;
-    \\        // Thin drift breaks up on the ribs; the summits keep their cap. Two scales, both gentler
-    \\        // than the first version: a 2.2 m noise at 30% read as leopard spots up close.
+    \\        // Drift thins the snow on the ribs and leaves the summits capped. Kept deliberately
+    \\        // weak: the photo textures already carry structure, and a strong mask multiply is what
+    \\        // turned this into patchwork.
     \\        vec4 d = noised(v_pos * 0.45 + vec3(13.0, 2.0, 7.0));
     \\        vec4 d2 = noised(v_pos * 0.11 + vec3(3.0, 9.0, 1.0));
     \\        float drift = 0.55 * smoothstep(0.30, 0.72, d.x) + 0.45 * smoothstep(0.25, 0.75, d2.x);
-    \\        snow *= 1.0 - (0.16 * drift + 0.06) * (1.0 - alt * 0.6);
+    \\        snow *= 1.0 - 0.07 * drift * (1.0 - alt * 0.6);
     \\        n = normalize(n + (d.yzw * 0.9 + m.yzw * 0.3) * snow);
     \\        float shore = abs(v_pos.y - u_sea_level) + warp * 1.5;
     \\        mud = (1.0 - smoothstep(0.0, u_mud_band, shore))
@@ -491,12 +501,19 @@ const fragment_src: [:0]const u8 =
     \\        vec3 fogc = mix(u_fog_colour, u_fog_sun, 0.15 + 0.55 * sun_amt);
     \\        outc = mix(outc, fogc, fog);
     \\    }
+    \\    if (u_debug_snow > 0.5) {
+    \\        frag = vec4(vec3(snow), 1.0);
+    \\        return;
+    \\    }
     \\    frag = vec4(outc, 1.0);
     \\}
 ;
 
 /// Owns the terrain program and its VAO/VBO/EBO. One instance per window.
 pub const DcRenderer = struct {
+    /// VOXEL_DEBUG_SNOW=1 paints the snow mask instead of the surface. Added while chasing the
+    /// patchwork: painting one term full-screen beat every guess about which term it was.
+    debug_snow: bool = false,
     shader: Shader,
     depth_shader: Shader,
     /// Two mesh sides (ADR 0042): the pending patch is uploaded into the back side across the
@@ -844,6 +861,7 @@ pub const DcRenderer = struct {
         self.shader.setFloat("u_stamp_lo", self.stamp_lo);
         self.shader.setFloat("u_stamp_hi", self.stamp_hi);
         self.shader.setFloat("u_snow_enabled", 1.0);
+        self.shader.setFloat("u_debug_snow", if (self.debug_snow) 1.0 else 0.0);
         self.shader.setFloat("u_shore_enabled", 1.0);
         self.shader.setFloat("u_rock_enabled", 1.0);
         gl.ActiveTexture(gl.TEXTURE0);

@@ -715,11 +715,16 @@ pub fn buildProps(
                 const pz = z + (rand01(ix, iz, 0x7EE2) - 0.5) * step * 0.8;
                 if (blocked(edits, px, pz)) continue;
                 const h_grid = grid.at(px, pz);
-                if (h_grid < dcw.SEA_LEVEL + 1.0 or h_grid > 66.0) continue; // treeline below the snow line
+                if (h_grid < dcw.SEA_LEVEL + 1.0 or h_grid > 84.0) continue; // treeline, plus krummholz
+                // Above the old 66 m treeline the trees thin out and shrink into wind-clipped
+                // krummholz, which is what gives a mountain foot its scale. Purely a function of
+                // height, so the usual neighbour rule keeps it world-anchored.
+                const alpine = std.math.clamp((h_grid - 66.0) / 18.0, 0.0, 1.0);
                 const ny = grid.normalY(px, pz);
                 if (ny < 0.86) continue;
                 const density = noise.fbm2(9101, px * 0.018, pz * 0.018, 3, 2.0, 0.5);
-                if (density < 0.02) continue;
+                if (density < 0.02 - alpine * 0.22) continue;
+                if (rand01(ix, iz, 0x7EE6) < alpine * 0.55) continue;
                 if (rand01(ix, iz, 0x7EE3) > 0.9) continue;
                 // Spacing without patch-order dependence: compare against the eight neighbouring
                 // CANDIDATES in absolute world space, each filtered by the same rules and ranked by
@@ -739,10 +744,12 @@ pub fn buildProps(
                         const npz = (@as(f32, @floatFromInt(nzz)) + 0.5) * step + (rand01(nx, nzz, 0x7EE2) - 0.5) * step * 0.8;
                         if (blocked(edits, npx, npz)) continue;
                         const nh = grid.at(npx, npz);
-                        if (nh < dcw.SEA_LEVEL + 1.0 or nh > 66.0) continue;
+                        if (nh < dcw.SEA_LEVEL + 1.0 or nh > 84.0) continue;
                         if (grid.normalY(npx, npz) < 0.86) continue;
-                        if (noise.fbm2(9101, npx * 0.018, npz * 0.018, 3, 2.0, 0.5) < 0.02) continue;
+                        const n_alpine = std.math.clamp((nh - 66.0) / 18.0, 0.0, 1.0);
+                        if (noise.fbm2(9101, npx * 0.018, npz * 0.018, 3, 2.0, 0.5) < 0.02 - n_alpine * 0.22) continue;
                         if (rand01(nx, nzz, 0x7EE3) > 0.9) continue;
+                        if (rand01(nx, nzz, 0x7EE6) < n_alpine * 0.55) continue;
                         if (rand01(nx, nzz, 0x7EE9) <= my_rank) continue;
                         const ndx = npx - px;
                         const ndz = npz - pz;
@@ -758,7 +765,45 @@ pub fn buildProps(
                 try out.trees.append(alloc, .{
                     .pos = .{ px, h - 0.1, pz },
                     .yaw = rand01(ix, iz, 0x7EE5) * std.math.tau,
-                    .scale = 0.75 + 0.55 * tint,
+                    .scale = (0.75 + 0.55 * tint) * (1.0 - alpine * 0.55),
+                    .tint = tint,
+                });
+            }
+        }
+    }
+
+    // Talus: an extra, denser rock pass on the steep ground between the treeline and the snow, where
+    // a mountain foot otherwise has nothing at all. Small stones, so they read as scree rather than
+    // as landmarks, and gated on slope so they collect below the faces instead of on them.
+    {
+        const step: f32 = 2.5;
+        const ix0: i32 = @intFromFloat(@floor(min_x / step));
+        const ix1: i32 = @intFromFloat(@floor((min_x + size - 0.001) / step));
+        const iz0: i32 = @intFromFloat(@floor(min_z / step));
+        const iz1: i32 = @intFromFloat(@floor((min_z + size - 0.001) / step));
+        var iz = iz0;
+        while (iz <= iz1) : (iz += 1) {
+            const z = (@as(f32, @floatFromInt(iz)) + 0.5) * step;
+            var ix = ix0;
+            while (ix <= ix1) : (ix += 1) {
+                const x = (@as(f32, @floatFromInt(ix)) + 0.5) * step;
+                const px = x + (rand01(ix, iz, 0x7A01) - 0.5) * step * 0.9;
+                const pz = z + (rand01(ix, iz, 0x7A02) - 0.5) * step * 0.9;
+                if (blocked(edits, px, pz)) continue;
+                const h_grid = grid.at(px, pz);
+                if (h_grid < 62.0 or h_grid > 96.0) continue;
+                const ny = grid.normalY(px, pz);
+                // Only where the ground is steep enough to shed scree, and broken into fields.
+                if (ny > 0.93) continue;
+                if (!inRockCluster(px, pz, 0.35)) continue;
+                if (rand01(ix, iz, 0x7A03) > 0.42) continue;
+                const tint = rand01(ix, iz, 0x7A04);
+                const scale = 0.18 + 0.42 * tint;
+                const h = dcw.heightAt(px, pz) + microdetail.height(px, pz);
+                try out.rocks.append(alloc, .{
+                    .pos = .{ px, h - ROCK_SINK * ROCK_HEIGHT * scale, pz },
+                    .yaw = rand01(ix, iz, 0x7A05) * std.math.tau,
+                    .scale = scale,
                     .tint = tint,
                 });
             }

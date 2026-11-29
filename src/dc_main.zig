@@ -413,6 +413,7 @@ pub fn main(init: std.process.Init) !void {
     var ao_work: ?[]u8 = null;
     defer if (ao_work) |buf| alloc.free(buf);
     var renderer = try vz.gfx.DcRenderer.init();
+    renderer.debug_snow = init.environ_map.get("VOXEL_DEBUG_SNOW") != null;
     defer renderer.deinit();
     renderer.upload(all_verts_s, all_idx_s);
     renderer.setAoEnabled(ao_enabled);
