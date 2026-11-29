@@ -512,6 +512,12 @@ pub const DcRenderer = struct {
     atmos_zenith: Vec3 = .{ .x = 0.30, .y = 0.45, .z = 0.70 },
     fog_veil: f32 = 2.6,
     fog_veil_start: f32 = 70.0,
+    /// Physical aerial-perspective LUT (ADR 0073): bound texture, its far distance, and the
+    /// viewport size the LUT was built for. ap_on = 0 falls back to the analytic fog.
+    ap_on: bool = false,
+    ap_tex: u32 = 0,
+    ap_far: f32 = 2500.0,
+    screen: [2]f32 = .{ 1920.0, 1080.0 },
     /// VOXEL_DEBUG_SNOW=1 paints the snow mask instead of the surface. Added while chasing the
     /// patchwork: painting one term full-screen beat every guess about which term it was.
     debug_snow: bool = false,
@@ -878,6 +884,12 @@ pub const DcRenderer = struct {
         self.shader.setVec3("u_zenith", .{ self.atmos_zenith.x, self.atmos_zenith.y, self.atmos_zenith.z });
         self.shader.setFloat("u_fog_veil", self.fog_veil);
         self.shader.setFloat("u_fog_veil_start", self.fog_veil_start);
+        self.shader.setFloat("u_ap_on", if (self.ap_on) 1.0 else 0.0);
+        self.shader.setFloat("u_ap_far", self.ap_far);
+        self.shader.setFloat2("u_screen", self.screen);
+        gl.ActiveTexture(gl.TEXTURE5);
+        gl.BindTexture(gl.TEXTURE_3D, self.ap_tex);
+        self.shader.setInt("u_aerial", 5);
         self.shader.setFloat("u_atmosphere", if (atmosphere) 1.0 else 0.0);
         self.shader.setFloat("u_detail", detail);
         self.shader.setFloat("u_surfaces", surfaces);

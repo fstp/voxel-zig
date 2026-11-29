@@ -15,6 +15,20 @@ uniform float u_cloud_top;
 uniform vec3 u_cloud_light;    // sun colour at cloud height
 uniform float u_atmosphere;    // 0 off, 1 on: horizon haze + Mie glow (ADR 0021)
 uniform float u_time_clouds;   // seconds, the clock the high decks advect with
+uniform sampler2D u_sky_lut;   // physical sky-view LUT (ADR 0073)
+uniform float u_use_lut;       // 1 = sample the LUT instead of the ramp
+uniform float u_lut_scale;     // exposure applied to the LUT's HDR radiance
+
+// Rebuild the LUT's own parameterisation from a direction: azimuth away from the sun on x,
+// zenith angle (sqrt-biased) on y. Must match skyViewDir() in sky_model.zig.
+vec2 skyLutUV(vec3 dir) {
+    vec3 sun_az = normalize(vec3(u_sun_dir.x, 0.0, u_sun_dir.z));
+    vec3 right = normalize(cross(sun_az, vec3(0.0, 1.0, 0.0)));
+    float az = atan(dot(dir.xz, right.xz), dot(dir.xz, sun_az.xz));
+    float zen = acos(clamp(dir.y, -1.0, 1.0));
+    float v = zen / (3.14159265 * 0.5);
+    return vec2(az / 3.14159265 * 0.5 + 0.5, v * v);
+}
 in vec2 v_ndc;
 out vec4 f_colour;
 
@@ -211,15 +225,23 @@ void main() {
     vec3 dir = normalize(far_point.xyz / far_point.w - u_eye);
 
     float h = clamp(dir.y, 0.0, 1.0);
-    vec3 col = mix(u_horizon, u_zenith, pow(h, 0.45));
+    vec3 col;
+    if (u_use_lut > 0.5) {
+        // Physical sky: Rayleigh + Mie single scattering with a multiple-scattering lift, from the
+        // sky-view LUT. Tonemapped into the display space the rest of the frame works in.
+        vec3 radiance = texture(u_sky_lut, skyLutUV(dir)).rgb * u_lut_scale;
+        col = pow(max(1.0 - exp(-radiance), 0.0), vec3(0.4545));
+    } else {
+        col = mix(u_horizon, u_zenith, pow(h, 0.45));
+    }
 
     float c = dot(dir, u_sun_dir);
     // 0.5 degree disc plus a wide glow, both in linear space (ADR 0008).
     float disc = smoothstep(0.99985, 0.99995, c);
     float glow = pow(max(c, 0.0), 220.0) * 0.55;
-    col += u_sun_colour * (disc * 3.0 + glow);
+    if (u_use_lut < 0.5) col += u_sun_colour * (disc * 3.0 + glow);
 
-    if (u_atmosphere > 0.5) {
+    if (u_atmosphere > 0.5 && u_use_lut < 0.5) {
         // Atmospheric depth without a second deck: a denser scattering layer toward the horizon,
         // tinted by the horizon colour, plus a Mie-like glow around the sun. Decima/Frostbite
         // shape; see ADR 0021.

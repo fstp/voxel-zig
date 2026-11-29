@@ -47,6 +47,7 @@ pub const gfx = struct {
     pub const Window = @import("gfx/window.zig").Window;
     pub const Shader = @import("gfx/shader.zig").Shader;
     pub const SkyRenderer = @import("gfx/sky_renderer.zig").SkyRenderer;
+    pub const SkyModel = @import("gfx/sky_model.zig").SkyModel;
     pub const Hud = @import("gfx/hud.zig").Hud;
     pub const DcRenderer = @import("gfx/dc_renderer.zig").DcRenderer;
     pub const WaterRenderer = @import("gfx/water_renderer.zig").WaterRenderer;

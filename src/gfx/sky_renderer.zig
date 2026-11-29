@@ -27,6 +27,10 @@ pub const SkyRenderer = struct {
     /// Optional atmospheric horizon haze + Mie glow (ADR 0021). Off by default so the engine's
     /// accepted sky look is unchanged; the DC viewer turns it on for the atmosphere pass.
     atmosphere: bool = false,
+    /// Physical sky LUT (ADR 0073). When on, the gradient is replaced by the sky-view LUT sample.
+    use_lut: bool = false,
+    lut_tex: u32 = 0,
+    lut_scale: f32 = 1.0,
     /// Cloud march steps. Was 22; measured at 4K the sky pass costs 8.12 ms median at 22 and
     /// 5.77 ms at 10, with a mean pixel difference of 1.9 against the 22-step frame (ADR 0044).
     cloud_steps: i32 = 10,
@@ -78,6 +82,12 @@ pub const SkyRenderer = struct {
         self.shader.setVec3("u_zenith", .{ ramp.zenith.x, ramp.zenith.y, ramp.zenith.z });
         self.shader.setVec3("u_horizon", .{ ramp.horizon.x, ramp.horizon.y, ramp.horizon.z });
         self.shader.setVec3("u_sun_colour", .{ ramp.sun.x, ramp.sun.y, ramp.sun.z });
+        // Physical sky LUT (ADR 0073): the sky pass samples it instead of the hand-authored ramp.
+        self.shader.setFloat("u_use_lut", if (self.use_lut) 1.0 else 0.0);
+        self.shader.setFloat("u_lut_scale", self.lut_scale);
+        gl.ActiveTexture(gl.TEXTURE6);
+        gl.BindTexture(gl.TEXTURE_2D, self.lut_tex);
+        self.shader.setInt("u_sky_lut", 6);
         // Stars only once the sun is well down; smoothstep keeps the fade clean.
         const elevation = sun.elevation();
         self.shader.setFloat("u_stars", 1.0 - smoothstep(-8.0, -2.0, elevation));

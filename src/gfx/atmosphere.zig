@@ -12,6 +12,14 @@
 const std = @import("std");
 
 pub const glsl =
+    \\// Physical aerial perspective (ADR 0073): in-scatter (rgb) and transmittance (a) from the eye to
+    \\// a distance, precomputed over the camera frustum by sky_model.zig. When u_ap_on is 0 the
+    \\// analytic path below runs instead.
+    \\uniform sampler3D u_aerial;
+    \\uniform float u_ap_on;
+    \\uniform float u_ap_far;
+    \\uniform vec2 u_screen;
+    \\
     \\// The sky's radiance in a direction: the same gradient and sun glow the sky pass draws, plus
     \\// the low-altitude haze lift, so a surface fading in fog converges to what is behind it.
     \\vec3 skyRadiance(vec3 dir, vec3 sun_dir, vec3 zenith, vec3 horizon, vec3 sun_colour) {
@@ -57,6 +65,19 @@ pub const glsl =
     \\vec3 applyAerial(vec3 colour, vec3 eye, vec3 world, vec3 dir, vec3 sun_dir, vec3 zenith,
     \\                 vec3 horizon, vec3 sun_colour, float density, float height, float base,
     \\                 float veil, float veil_start) {
+    \\    if (u_ap_on > 0.5) {
+    \\        // The LUT is indexed by screen position and by a sqrt-biased distance slice, matching
+    \\        // buildAerial() in sky_model.zig. Its radiance is HDR, this surface is display space.
+    \\        vec2 uv = clamp(gl_FragCoord.xy / max(u_screen, vec2(1.0)), 0.0, 1.0);
+    \\        float dist = length(world - eye);
+    \\        float z = sqrt(clamp(dist / max(u_ap_far, 1.0), 0.0, 1.0));
+    \\        vec4 ap = texture(u_aerial, vec3(uv, z));
+    \\        // Composite in LINEAR space. The surface colour arrives display-encoded, and adding an
+    \\        // encoded in-scatter to it over-brightens small values badly: 0.03 linear is 0.2 after
+    \\        // an encode, which washed every surface toward white.
+    \\        vec3 lin = pow(max(colour, 0.0), vec3(2.2)) * ap.a + max(ap.rgb, 0.0);
+    \\        return pow(max(lin, 0.0), vec3(0.4545));
+    \\    }
     \\    float tau = fogTau(eye, world, density, height, base, veil, veil_start);
     \\    float T = exp(-tau);
     \\    float lobe = min(hgPhase(dot(dir, sun_dir), 0.76) * 0.10, 1.6);

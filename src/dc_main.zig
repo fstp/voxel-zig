@@ -6,6 +6,7 @@ const vz = @import("voxel_zig");
 const sun_mod = vz.world.sun;
 const foliage_anim = vz.world.foliage_animation;
 const Vec3 = vz.math.Vec3;
+const Mat4 = vz.math.Mat4;
 const gfx = vz.gfx;
 const sdl = @import("sdl3");
 const gl = @import("gl");
@@ -255,6 +256,16 @@ pub fn main(init: std.process.Init) !void {
     // block world uses so the two are comparable by eye.
     var sky = try vz.gfx.SkyRenderer.init();
     defer sky.deinit();
+    // Physical sky and aerial perspective (ADR 0073). VOXEL_ATMOS=0 keeps the hand-authored ramp.
+    var sky_model = try vz.gfx.SkyModel.init();
+    defer sky_model.deinit();
+    var use_atmos_lut = true;
+    if (init.environ_map.get("VOXEL_ATMOS")) |raw| {
+        if (raw.len > 0 and raw[0] == '0') use_atmos_lut = false;
+    }
+    sky.use_lut = use_atmos_lut;
+    sky.lut_tex = sky_model.skyview_tex;
+    sky.lut_scale = 1.0;
     // The high cirrus deck is gone (ADR 0021). The replacement is a horizon haze band in the sky
     // plus analytic height fog / aerial perspective on the terrain. VOXEL_ATMOSPHERE=0 turns both
     // off for A/B screenshots.
@@ -306,6 +317,12 @@ pub fn main(init: std.process.Init) !void {
     var fog_veil: f32 = 2.6;
     if (init.environ_map.get("VOXEL_FOG_VEIL")) |raw| {
         fog_veil = std.fmt.parseFloat(f32, raw) catch fog_veil;
+    }
+    // Far distance the aerial-perspective LUT covers. Past this the last slice is reused; 2.5 km
+    // is well beyond the 256 m patch, so the haze has fully converged by the edge.
+    var ap_far: f32 = 2500.0;
+    if (init.environ_map.get("VOXEL_AP_FAR")) |raw| {
+        ap_far = std.fmt.parseFloat(f32, raw) catch ap_far;
     }
     var fog_veil_start: f32 = 70.0;
     if (init.environ_map.get("VOXEL_FOG_VEIL_START")) |raw| {
@@ -1402,6 +1419,27 @@ pub fn main(init: std.process.Init) !void {
         // The sky pass fills the whole screen, so with it running the magenta clear colour is never
         // visible and a hole shows sky instead. In the diagnostic mode the background is left empty
         // so every hole is the one colour the render cannot produce.
+        if (use_atmos_lut) {
+            sky_model.update(
+                .{ lighting.sun_dir.x, lighting.sun_dir.y, lighting.sun_dir.z },
+                @max(camera.position.y, 0.0),
+                window.width,
+                window.height,
+            );
+            sky.lut_tex = sky_model.skyview_tex;
+            // The aerial LUT depends on the camera, so it is rebuilt every frame. It covers the
+            // whole view distance: past it the last slice is reused, which is the same clamp the
+            // shader does.
+            const vp_inv = camera.viewProjection(aspect).inverse() orelse vp;
+            sky_model.buildAerial(
+                vp_inv.m,
+                .{ camera.position.x, camera.position.y, camera.position.z },
+                .{ lighting.sun_dir.x, lighting.sun_dir.y, lighting.sun_dir.z },
+                ap_far,
+                window.width,
+                window.height,
+            );
+        }
         q_sky.begin();
         if (!bg_magenta) sky.draw(vp, camera.position, &sun, true, cloud_shift);
         q_sky.end();
@@ -1419,6 +1457,23 @@ pub fn main(init: std.process.Init) !void {
         // The aerial-perspective in-scatter needs the zenith in the same display space, and the veil
         // parameters. Set once per frame on every surface renderer (ADR 0072).
         const fog_zenith = Vec3.init(encode(ramp.zenith.x), encode(ramp.zenith.y), encode(ramp.zenith.z));
+        // The aerial LUT is built for this camera; hand it to every surface renderer.
+        renderer.ap_on = use_atmos_lut;
+        renderer.ap_tex = sky_model.aerial_tex;
+        renderer.ap_far = ap_far;
+        renderer.screen = .{ @floatFromInt(window.width), @floatFromInt(window.height) };
+        grass.ap_on = use_atmos_lut;
+        grass.ap_tex = sky_model.aerial_tex;
+        grass.ap_far = ap_far;
+        grass.screen = .{ @floatFromInt(window.width), @floatFromInt(window.height) };
+        props.ap_on = use_atmos_lut;
+        props.ap_tex = sky_model.aerial_tex;
+        props.ap_far = ap_far;
+        props.screen = .{ @floatFromInt(window.width), @floatFromInt(window.height) };
+        water.ap_on = use_atmos_lut;
+        water.ap_tex = sky_model.aerial_tex;
+        water.ap_far = ap_far;
+        water.screen = .{ @floatFromInt(window.width), @floatFromInt(window.height) };
         renderer.atmos_zenith = fog_zenith;
         renderer.fog_veil = fog_veil;
         renderer.fog_veil_start = fog_veil_start;
