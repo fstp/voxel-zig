@@ -81,61 +81,6 @@ fn addTri(md: *MeshData, alloc: std.mem.Allocator, a: u32, b: u32, c: u32) !void
     try md.idx.append(alloc, c);
 }
 
-/// A stylised conifer: a trunk cylinder plus overlapping foliage cones. The trunk and foliage
-/// side counts are separate because only the trunk can be coarsened inside the 1 px budget.
-/// World height is about 6.5 m at scale 1.
-fn buildTree(alloc: std.mem.Allocator, trunk_sides: usize, cone_sides: usize, cones: usize) !MeshData {
-    var md = MeshData{};
-    errdefer md.deinit(alloc);
-    const two_pi = std.math.tau;
-
-    // Trunk: two rings, open ends. Its silhouette is small, so coarsening the trunk is the only
-    // safe way to make a cheaper LOD without moving the canopy silhouette at a useful distance.
-    const trunk_h: f32 = scatter.TREE_TRUNK_TOP;
-    const r0: f32 = scatter.TREE_TRUNK_RADIUS;
-    const r1: f32 = 0.13; // taper only; the footprint at the ground is r0
-    var ring0: [24]u32 = undefined;
-    var ring1: [24]u32 = undefined;
-    for (0..trunk_sides) |i| {
-        const a = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(trunk_sides)) * two_pi;
-        const cx = @cos(a);
-        const sz = @sin(a);
-        ring0[i] = try addVertex(&md, alloc, .{ cx * r0, 0, sz * r0 }, .{ cx, 0, sz }, .{ 0.20, 0.14, 0.09 }, 0.0);
-        ring1[i] = try addVertex(&md, alloc, .{ cx * r1, trunk_h, sz * r1 }, .{ cx, 0, sz }, .{ 0.22, 0.16, 0.11 }, 0.02);
-    }
-    for (0..trunk_sides) |i| {
-        const j = (i + 1) % trunk_sides;
-        try addTri(&md, alloc, ring0[i], ring1[i], ring0[j]);
-        try addTri(&md, alloc, ring0[j], ring1[i], ring1[j]);
-    }
-
-    // Foliage cones. Keep the cone count and sides identical across LODs: dropping tiers or
-    // sides changes the silhouette by far more than 1 px at the near threshold.
-    for (0..cones) |ci| {
-        const f = @as(f32, @floatFromInt(ci));
-        const base_y: f32 = 1.35 + f * 0.85;
-        const radius: f32 = 1.95 - f * 0.26;
-        const height: f32 = 2.30 - f * 0.12;
-        const shade = 0.82 + 0.18 * (f / @as(f32, @floatFromInt(@max(cones, 1))));
-        const col = [3]f32{ 0.075 * shade, 0.20 * shade, 0.065 * shade };
-        const rigid = 0.30 + 0.16 * f;
-        var ring: [24]u32 = undefined;
-        for (0..cone_sides) |i| {
-            const a = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(cone_sides)) * two_pi;
-            const cx = @cos(a);
-            const sz = @sin(a);
-            const n = Vec3.init(cx * height, radius, sz * height).normalized();
-            ring[i] = try addVertexPart(&md, alloc, .{ cx * radius, base_y, sz * radius }, .{ n.x, n.y, n.z }, col, rigid, base_y);
-        }
-        const tip = try addVertexPart(&md, alloc, .{ 0, base_y + height, 0 }, .{ 0, 1, 0 }, col, rigid + 0.2, base_y);
-        for (0..cone_sides) |i| {
-            const j = (i + 1) % cone_sides;
-            try addTri(&md, alloc, ring[i], tip, ring[j]);
-        }
-    }
-    return md;
-}
-
 /// A flattened low-poly boulder.
 const WindProfile = struct { rigid: f32, pivot: f32 };
 
@@ -154,7 +99,7 @@ fn windForVertex(is_foliage: bool, y: f32, foliage_lo: f32, foliage_hi: f32, piv
 fn appendTransformed(dst: *MeshData, src: *const MeshData, alloc: std.mem.Allocator, t: Prop) !void {
     const c = @cos(t.yaw);
     const s = @sin(t.yaw);
-    // The per-tree vertex shader multiplies a_col by this tint factor. The aggregate is one
+    // The per-tree vertex shader multiplies a_col by this tint factor. A merged mesh is one
     // identity instance, so bake the same factor here or every far tree changes shade at the
     // 55 m cutoff.
     const tint = 0.80 + 0.45 * t.tint;
@@ -708,28 +653,13 @@ pub const HeroTreeLevel = struct {
     bark_tris: usize = 0,
     leaf_tris: usize = 0,
     /// No leaf texture: the leaf geometry is solid clumps merged into `bark`, so the level draws as
-    /// one opaque mesh. That is what lets the far level feed the merged aggregate.
+    /// one opaque mesh, so it needs neither the atlas nor the alpha test.
     solid: bool = false,
-};
-
-/// Triangle counts of `buildTree` at the three LOD settings in `init`, and of the mesh the
-/// far-field aggregate merges. The import replaces a tier only when it is at or under that
-/// tier's budget, so an imported tree can never make a far LOD more expensive.
-pub const TREE_PROC_TRIS = [3]usize{ 84, 76, 70 };
-pub const TREE_AGGREGATE_TRIS: usize = 84;
-
-const Aggregate = struct {
-    mesh: Mesh = .{},
-    instance_vbo: u32 = 0,
-    tree_count: usize = 0,
 };
 
 /// Shared foliage geometry handles. This is the GL equivalent of the paper's reusable clusters:
 /// each mesh is uploaded once and all instances/LODs that use it reference the same VBO/EBO.
 pub const AssetId = enum(u8) {
-    tree_lod0,
-    tree_lod1,
-    tree_lod2,
     rock,
     snow,
     shore,
@@ -744,7 +674,9 @@ pub const AssetStats = struct {
 };
 
 pub const AssetRegistry = struct {
-    meshes: [7]Mesh = .{ .{}, .{}, .{}, .{}, .{}, .{}, .{} },
+    meshes: [4]Mesh = .{ .{}, .{}, .{}, .{} },
+
+
 
     fn add(self: *AssetRegistry, id: AssetId, mesh: Mesh) void {
         self.meshes[@intFromEnum(id)] = mesh;
@@ -776,7 +708,6 @@ pub const PropRenderer = struct {
     shader: Shader,
     depth_shader: Shader,
     assets: AssetRegistry = .{},
-    tree_instances: [3]u32 = .{ 0, 0, 0 },
     rock_instances: u32 = 0,
     rock_count: usize = 0,
     bush_instances: u32 = 0,
@@ -799,16 +730,6 @@ pub const PropRenderer = struct {
     rock_glb_arm: u32 = 0,
     rock_use_arm: bool = true,
     nrm_diag_done: bool = false,
-    /// Imported tree geometry (VOXEL_TREE_GLB), kept in CPU form so the far aggregate merges the
-    /// same mesh the near trees draw. `imported_tree_lods[lod]` is true when the import is at or
-    /// under that procedural LOD's triangle budget; the aggregate uses it when it is at or under
-    /// the 84-triangle aggregate source budget.
-    imported_tree: MeshData = .{},
-    imported_tree_valid: bool = false,
-    imported_tree_lods: [3]bool = .{ false, false, false },
-    imported_tree_aggregate: bool = false,
-    imported_tree_tris: usize = 0,
-    imported_tree_foliage: usize = 0,
     /// Imported hero prop (VOXEL_HERO_GLB): albedo on texture unit 3, tangent normal on unit 4.
     hero_mesh: Mesh = .{},
     hero_instances: u32 = 0,
@@ -827,9 +748,6 @@ pub const PropRenderer = struct {
     hero_tree_fade: f32 = 2.0,
     hero_tree_leaf_tex: u32 = 0,
     hero_tree_leaf_size: [2]u32 = .{ 0, 0 },
-    /// Geometry of the cheapest solid level, used as the source mesh for the merged far aggregate
-    /// when the procedural tree is gone.
-    hero_tree_agg: MeshData = .{},
     hero_tree_instances: [HERO_TREE_LEVELS]u32 = .{ 0, 0, 0, 0 },
     hero_tree_ready: bool = false,
     hero_tree_count: usize = 0,
@@ -880,18 +798,6 @@ pub const PropRenderer = struct {
     /// World-unit distance at which per-part wind fades out; set by the app from its screen error.
     animation_cutoff: f32 = 95.0,
     animation_fade: f32 = 15.0,
-    aggregates: [MAX_AGGREGATES]Aggregate = std.mem.zeroes([MAX_AGGREGATES]Aggregate),
-    aggregate_count: usize = 0,
-    aggregate_tree_count: usize = 0,
-    aggregate_center_x: f32 = 0.0,
-    aggregate_center_z: f32 = 0.0,
-    aggregate_distance: f32 = 55.0,
-    lod_focal: f32 = 1519.0,
-    force_lod: ?u8 = null,
-    last_lod: [MAX_TREE_STATE]u8 = @splat(255),
-    last_tree_instances: usize = 0,
-    last_aggregate_instances: usize = 0,
-    last_lod_counts: [4]usize = .{ 0, 0, 0, 0 },
 
     pub fn init(alloc: std.mem.Allocator) !PropRenderer {
         var shader = try Shader.init(vertex_src, fragment_src);
@@ -935,20 +841,6 @@ pub const PropRenderer = struct {
             if (self.moss_ao[1] != 0) "yes" else "no",
             self.moss_sizes[0][0], self.moss_sizes[0][1],
         });
-
-        const lods = [_]struct { trunk_sides: usize, cone_sides: usize, cones: usize }{
-            .{ .trunk_sides = 12, .cone_sides = 12, .cones = 5 },
-            .{ .trunk_sides = 8, .cone_sides = 12, .cones = 5 },
-            .{ .trunk_sides = 5, .cone_sides = 12, .cones = 5 },
-        };
-        const tree_assets = [_]AssetId{ .tree_lod0, .tree_lod1, .tree_lod2 };
-        for (0..3) |i| {
-            var md = try buildTree(alloc, lods[i].trunk_sides, lods[i].cone_sides, lods[i].cones);
-            defer md.deinit(alloc);
-            gl.GenBuffers(1, @ptrCast(&self.tree_instances[i]));
-            const mesh = try uploadMesh(alloc, &md, self.tree_instances[i]);
-            self.assets.add(tree_assets[i], mesh);
-        }
 
         var rock = try buildRock(alloc);
         defer rock.deinit(alloc);
@@ -1003,9 +895,6 @@ pub const PropRenderer = struct {
     pub fn deinit(self: *PropRenderer, alloc: std.mem.Allocator) void {
         self.rocks.deinit(alloc);
         self.hero_rest.deinit(alloc);
-        self.imported_tree.deinit(alloc);
-        self.hero_tree_agg.deinit(alloc);
-        self.clearAggregates();
         if (self.hero_mesh.vao != 0) destroyMesh(&self.hero_mesh);
         if (self.hero_instances != 0) gl.DeleteBuffers(1, @ptrCast(&self.hero_instances));
         for (&self.hero_tree) |*lvl| {
@@ -1020,9 +909,6 @@ pub const PropRenderer = struct {
         if (self.normal_tex != 0) gl.DeleteTextures(1, @ptrCast(&self.normal_tex));
         if (self.arm_tex != 0) gl.DeleteTextures(1, @ptrCast(&self.arm_tex));
         self.assets.deinit();
-        for (0..3) |i| {
-            if (self.tree_instances[i] != 0) gl.DeleteBuffers(1, @ptrCast(&self.tree_instances[i]));
-        }
         if (self.rock_instances != 0) gl.DeleteBuffers(1, @ptrCast(&self.rock_instances));
         if (self.bush_instances != 0) gl.DeleteBuffers(1, @ptrCast(&self.bush_instances));
         if (self.snow_instances != 0) gl.DeleteBuffers(1, @ptrCast(&self.snow_instances));
@@ -1041,121 +927,6 @@ pub const PropRenderer = struct {
             "assets: {d} shared meshes, {d} vertices, {d} indices, {d} geometry bytes\n",
             .{ s.assets, s.vertices, s.indices, s.bytes },
         );
-    }
-
-    /// The mesh/instance handles are one per asset and reused by every instance of that asset.
-    pub fn assetIdForLod(lod: usize) AssetId {
-        const ids = [_]AssetId{ .tree_lod0, .tree_lod1, .tree_lod2 };
-        return ids[lod];
-    }
-
-    /// Uploads the rock list once per scatter build.
-    /// Replaces the tree mesh with an imported GLB (task 13.1 / 15.1). `target_height` scales the
-    /// asset so its bounding box matches the procedural tree, which is what the LOD chooser and the
-    /// aggregate merge assume. LOD0 always takes the import; LOD1/LOD2 and the far aggregate take
-    /// it only when it is no more triangles than the procedural mesh they replace, so a light
-    /// import cannot pop back to a cone at 44 m or 55 m while a heavy one still has a proxy.
-    /// Returns the triangle count that was uploaded.
-    pub fn replaceTreeMeshFromGlb(
-        self: *PropRenderer,
-        alloc: std.mem.Allocator,
-        io: std.Io,
-        path: []const u8,
-        target_height: f32,
-        lin: f32,
-    ) !usize {
-        var glb_mesh = try glb.loadFile(alloc, io, path, lin);
-        defer glb_mesh.deinit(alloc);
-        if (glb_mesh.verts.items.len == 0) return error.EmptyGlb;
-
-        var lo: f32 = std.math.floatMax(f32);
-        var hi: f32 = -std.math.floatMax(f32);
-        for (glb_mesh.verts.items) |v| {
-            lo = @min(lo, v.pos[1]);
-            hi = @max(hi, v.pos[1]);
-        }
-        const scale = if (hi - lo > 1e-4) target_height / (hi - lo) else 1.0;
-
-        // The wind pivot is the base of the canopy. A tree may have several foliage materials;
-        // use the lowest and highest foliage vertex so the whole canopy bends from one line.
-        var foliage_lo: f32 = std.math.floatMax(f32);
-        var foliage_hi: f32 = -std.math.floatMax(f32);
-        var foliage_count: usize = 0;
-        for (glb_mesh.verts.items) |v| {
-            if (palette.classify(glb_mesh.materialName(v.mat)) == .foliage) {
-                foliage_lo = @min(foliage_lo, v.pos[1]);
-                foliage_hi = @max(foliage_hi, v.pos[1]);
-                foliage_count += 1;
-            }
-        }
-        // No named foliage: fall back to a geometric canopy split rather than leaving an unnamed
-        // tree completely rigid. Everything above 25 % of the height pivots at that line.
-        const unnamed_foliage = foliage_count == 0;
-        if (unnamed_foliage) {
-            foliage_lo = lo + (hi - lo) * 0.25;
-            foliage_hi = hi;
-        }
-        const pivot_y = (foliage_lo - lo) * scale;
-
-        var md = MeshData{};
-        errdefer md.deinit(alloc);
-        try md.verts.ensureTotalCapacity(alloc, glb_mesh.verts.items.len);
-        for (glb_mesh.verts.items) |v| {
-            const name = glb_mesh.materialName(v.mat);
-            const kind = palette.classify(name);
-            const is_foliage = kind == .foliage or (unnamed_foliage and v.pos[1] >= foliage_lo);
-            const wind = windForVertex(is_foliage, v.pos[1], foliage_lo, foliage_hi, pivot_y);
-            md.verts.appendAssumeCapacity(.{
-                .pos = .{ v.pos[0] * scale, (v.pos[1] - lo) * scale, v.pos[2] * scale },
-                .nrm = v.nrm,
-                .col = palette.mapLinear(name, v.col),
-                .rigid = wind.rigid,
-                .pivot = wind.pivot,
-                .uv = v.uv,
-            });
-        }
-        try md.idx.appendSlice(alloc, glb_mesh.idx.items);
-        const tris = md.idx.items.len / 3;
-
-        // LOD0 always takes the import. LOD1/LOD2 only when they stay inside their triangle
-        // budget; otherwise the procedural tier remains the far proxy.
-        self.imported_tree_lods = .{ true, tris <= TREE_PROC_TRIS[1], tris <= TREE_PROC_TRIS[2] };
-        self.imported_tree_aggregate = tris <= TREE_AGGREGATE_TRIS;
-        for (0..3) |lod| {
-            if (!self.imported_tree_lods[lod]) continue;
-            const slot = &self.assets.meshes[@intFromEnum(assetIdForLod(lod))];
-            const mesh = try uploadMesh(alloc, &md, self.tree_instances[lod]);
-            if (slot.vao != 0) destroyMesh(slot);
-            slot.* = mesh;
-        }
-
-        self.imported_tree.deinit(alloc);
-        self.imported_tree = md;
-        self.imported_tree_valid = true;
-        self.imported_tree_tris = tris;
-        self.imported_tree_foliage = foliage_count;
-        for (glb_mesh.material_names.items) |name| {
-            const k = palette.classify(name);
-            if (palette.target(k)) |t| {
-                std.debug.print("tree palette: {s} -> {d:.3}/{d:.3}/{d:.3} (explicit entry, delta 0)\n", .{
-                    name, t[0], t[1], t[2],
-                });
-            } else {
-                std.debug.print("tree palette: {s} -> legacy weights (no palette entry)\n", .{name});
-            }
-        }
-        std.debug.print(
-            "tree glb: {s}: {d} tris, {d} foliage verts, {d:.2} m; imported LOD {d}{d}{d}, aggregate {} (budgets {d}/{d}/{d})\n",
-            .{
-                path, tris, foliage_count, target_height,
-                @intFromBool(self.imported_tree_lods[0]),
-                @intFromBool(self.imported_tree_lods[1]),
-                @intFromBool(self.imported_tree_lods[2]),
-                self.imported_tree_aggregate,
-                TREE_PROC_TRIS[0], TREE_PROC_TRIS[1], TREE_PROC_TRIS[2],
-            },
-        );
-        return tris;
     }
 
     /// Imports a GLB as the rock layer's "hero" prop (VOXEL_HERO_GLB): scaled so its widest
@@ -1323,7 +1094,7 @@ pub const PropRenderer = struct {
         const leaf_tris_count = leaf_md.idx.items.len / 3;
         // No leaf texture means the leaves are solid clumps (--leaf-solid): fold them into the bark
         // mesh with palette colours so the level is one opaque mesh. That is what lets the far level
-        // feed the merged aggregate, which has no texture path of its own.
+        // read as a canopy at 34 m without an atlas.
         const solid = leaf_glb.albedo == null;
         if (solid) {
             const base: u32 = @intCast(bark_md.verts.items.len);
@@ -1343,12 +1114,6 @@ pub const PropRenderer = struct {
         self.hero_tree[level].solid = solid;
         if (!solid) {
             self.hero_tree[level].leaf = try uploadMesh(alloc, &leaf_md, self.hero_tree_instances[level]);
-        } else if (level + 1 == HERO_TREE_LEVELS) {
-            // The cheapest level doubles as the aggregate source: move its geometry (already world-
-            // free, palette-coloured, opaque) into the field buildAggregates merges from.
-            self.hero_tree_agg.deinit(alloc);
-            self.hero_tree_agg = bark_md;
-            bark_md = MeshData{};
         }
 
         stb.stbi_set_flip_vertically_on_load(0);
@@ -1520,8 +1285,12 @@ pub const PropRenderer = struct {
             if (f.u <= 0.0) {
                 self.hero_buckets.add(f.fine, 1.0, p);
             } else {
+                // The coarse level is always drawn whole and the fine level dithers out on top of
+                // it. Complementary coverage looked like a translucent tree: the two levels are
+                // different meshes, so the pixels one level discards are not the pixels the other
+                // one covers, and the sky came through the gaps.
+                self.hero_buckets.add(f.coarse, 1.0, p);
                 self.hero_buckets.add(f.fine, 1.0 - f.u, p);
-                self.hero_buckets.add(f.coarse, f.u, p);
             }
         }
     }
@@ -1625,7 +1394,7 @@ pub const PropRenderer = struct {
     /// slot count first: 20 trees is ~840k bark plus ~190k leaf triangles, which the props pass
     /// pays only for the ring where a leaf card is wider than a few pixels.
     pub const HERO_TREES: usize = 2048;
-    /// Metres. Every tree inside this draws hero geometry; past it the merged aggregate takes over.
+    /// Metres. Every tree inside this draws hero geometry; the band list ends at this distance.
     pub const HERO_TREE_DISTANCE: f32 = 4096.0;
 
     /// Promotes the HERO_ROCKS scatter rocks nearest the eye (and in front of it) to the imported
@@ -1797,116 +1566,6 @@ pub const PropRenderer = struct {
         gl.BufferData(gl.ARRAY_BUFFER, @intCast(props.len * @sizeOf(Prop)), props.ptr, gl.STATIC_DRAW);
     }
 
-    fn clearAggregates(self: *PropRenderer) void {
-        for (self.aggregates[0..self.aggregate_count]) |*a| {
-            destroyMesh(&a.mesh);
-            if (a.instance_vbo != 0) gl.DeleteBuffers(1, @ptrCast(&a.instance_vbo));
-        }
-        self.aggregate_count = 0;
-        self.aggregate_tree_count = 0;
-    }
-
-    /// Merge trees beyond `aggregate_distance` from the patch centre into one static mesh per
-    /// 32 m cell. Near trees keep their per-tree screen-space LODs; far trees collapse to one
-    /// instance per cell. This is the practical GL equivalent of merging distant plant parts.
-    pub fn uploadTrees(self: *PropRenderer, alloc: std.mem.Allocator, trees: []const Prop, min_x: f32, min_z: f32, size: f32) !void {
-        self.clearAggregates();
-        self.aggregate_center_x = min_x + size * 0.5;
-        self.aggregate_center_z = min_z + size * 0.5;
-        self.last_lod = @splat(255);
-
-        const Cell = struct {
-            ix: i32,
-            iz: i32,
-            count: usize = 0,
-            trees: [MAX_AGG_TREES]usize = undefined,
-        };
-        var cells: [MAX_AGGREGATES]Cell = undefined;
-        var cell_count: usize = 0;
-        const cutoff2 = self.aggregate_distance * self.aggregate_distance;
-        for (trees, 0..) |t, i| {
-            const dx = t.pos[0] - self.aggregate_center_x;
-            const dz = t.pos[2] - self.aggregate_center_z;
-            if (dx * dx + dz * dz <= cutoff2) continue;
-            const ix: i32 = @intFromFloat(@floor(t.pos[0] / 32.0));
-            const iz: i32 = @intFromFloat(@floor(t.pos[2] / 32.0));
-            var ci: usize = 0;
-            while (ci < cell_count) : (ci += 1) {
-                if (cells[ci].ix == ix and cells[ci].iz == iz) break;
-            }
-            if (ci == cell_count) {
-                if (cell_count >= MAX_AGGREGATES) continue;
-                cells[cell_count] = .{ .ix = ix, .iz = iz };
-                cell_count += 1;
-            }
-            if (cells[ci].count < MAX_AGG_TREES) {
-                cells[ci].trees[cells[ci].count] = i;
-                cells[ci].count += 1;
-            }
-        }
-        if (cell_count == 0) return;
-
-        var procedural_src: MeshData = undefined;
-        const use_hero = self.hero_tree_agg.verts.items.len > 0;
-        const use_import = !use_hero and self.imported_tree_valid and self.imported_tree_aggregate;
-        if (!use_hero and !use_import) procedural_src = try buildTree(alloc, 12, 12, 5);
-        defer if (!use_hero and !use_import) procedural_src.deinit(alloc);
-        const src: *const MeshData = if (use_hero) &self.hero_tree_agg else if (use_import) &self.imported_tree else &procedural_src;
-        // One mesh and one instance buffer for every far cell (ADR 0042): 45 cells used to be 45
-        // draw calls in the main pass and 45 more in each shadow cascade. The cells are static for
-        // the life of a patch, so nothing is lost by concatenating them; the merged vertices are
-        // written in WORLD space and the single instance is the identity. (The first version
-        // subtracted the cell centre here, from a per-cell instancing design that no longer
-        // existed, and drew the whole far forest around the world origin.)
-        var merged = MeshData{};
-        defer merged.deinit(alloc);
-        var cells_used: usize = 0;
-        var merged_trees: usize = 0;
-        for (cells[0..cell_count]) |cell| {
-            if (cell.count == 0) continue;
-            for (cell.trees[0..cell.count]) |ti| {
-                try appendTransformed(&merged, src, alloc, trees[ti]);
-            }
-            cells_used += 1;
-            merged_trees += cell.count;
-        }
-        if (merged.verts.items.len == 0) return;
-        {
-            var lo = [3]f32{ std.math.floatMax(f32), std.math.floatMax(f32), std.math.floatMax(f32) };
-            var hi = [3]f32{ -std.math.floatMax(f32), -std.math.floatMax(f32), -std.math.floatMax(f32) };
-            for (merged.verts.items) |v| for (0..3) |c| {
-                lo[c] = @min(lo[c], v.pos[c]);
-                hi[c] = @max(hi[c], v.pos[c]);
-            };
-            std.debug.print("aggregate bbox: x {d:.1}..{d:.1}, z {d:.1}..{d:.1} (patch centre {d:.1},{d:.1})\n", .{ lo[0], hi[0], lo[2], hi[2], self.aggregate_center_x, self.aggregate_center_z });
-        }
-        var instance_vbo: u32 = 0;
-        gl.GenBuffers(1, @ptrCast(&instance_vbo));
-        // The instance record is the identity: everything is already in world space.
-        const identity = Prop{ .pos = .{ 0.0, 0.0, 0.0 }, .yaw = 0, .scale = 1, .tint = 0.444 };
-        gl.BindBuffer(gl.ARRAY_BUFFER, instance_vbo);
-        gl.BufferData(gl.ARRAY_BUFFER, @sizeOf(Prop), &identity, gl.STATIC_DRAW);
-        const mesh = try uploadMesh(alloc, &merged, instance_vbo);
-        self.aggregates[self.aggregate_count] = .{ .mesh = mesh, .instance_vbo = instance_vbo, .tree_count = merged_trees };
-        self.aggregate_count += 1;
-        self.aggregate_tree_count = merged_trees;
-        std.debug.print("aggregate: {d} cells merged into 1 draw, {d} trees, {d} verts, {d} indices ({s} source)\n", .{
-            cells_used, merged_trees, merged.verts.items.len, merged.idx.items.len,
-            if (use_hero) "hero L3" else if (use_import) "imported" else "procedural",
-        });
-        std.debug.print(
-            "trees: {d} total, {d} merged into {d} aggregate instances (cutoff {d:.0} m)\n",
-            .{ trees.len, self.aggregate_tree_count, self.aggregate_count, self.aggregate_distance },
-        );
-    }
-
-    pub fn logTreeStats(self: *const PropRenderer) void {
-        std.debug.print(
-            "tree draw: {d} per-tree instances (L0 {d} L1 {d} L2 {d} L3 {d}) + {d} aggregate instances ({d} trees merged)\n",
-            .{ self.last_tree_instances, self.last_lod_counts[0], self.last_lod_counts[1], self.last_lod_counts[2], self.last_lod_counts[3], self.last_aggregate_instances, self.aggregate_tree_count },
-        );
-    }
-
     /// Shadow pass: cast the highest-detail tree mesh. Using the mid LOD here while the camera
     /// draws LOD0 made every near tree shadow itself against a different canopy silhouette, which
     /// showed up as hard dark wedges on the lower cones. The extra triangles are trivial next to
@@ -1955,7 +1614,7 @@ pub const PropRenderer = struct {
     }
 
     /// Partitions near trees by projected screen size with hysteresis and draws each LOD with one
-    /// instanced call; far trees are already merged into one static aggregate per 32 m cell.
+    /// instanced call, one per (level, dither step) bucket.
     pub fn drawTrees(
         self: *PropRenderer,
         view_projection: Mat4,
@@ -1976,12 +1635,9 @@ pub const PropRenderer = struct {
         if (trees.len == 0) return;
         self.updateHeroTreeSelection(trees, eye);
         self.begin(view_projection, eye, sun_dir, sun_colour, ambient_sky, ambient_ground, fog_colour, fog_sun, fog_density, fog_height, fog_base, time, shadow);
-        // Every tree inside the aggregate cutoff is hero geometry (ADR 0061). There is no procedural
+        // Every tree is hero geometry (ADR 0061). There is no procedural
         // tier left: the chain's bands pick the level and dissolve across their boundaries.
         self.drawHeroTrees();
-        self.last_tree_instances = self.hero_tree_count;
-        self.last_lod_counts = .{ 0, 0, 0, 0 };
-        self.last_aggregate_instances = 0;
     }
 
 
@@ -2296,15 +1952,6 @@ pub const PropRenderer = struct {
         self.shader.setFloat("u_moss_on", 1.0);
     }
 
-    fn drawLod(self: *PropRenderer, lod: usize, props: []const Prop, time: f32) void {
-        _ = time;
-        if (props.len == 0) return;
-        gl.BindBuffer(gl.ARRAY_BUFFER, self.tree_instances[lod]);
-        gl.BufferData(gl.ARRAY_BUFFER, @intCast(props.len * @sizeOf(Prop)), props.ptr, gl.STATIC_DRAW);
-        const mesh = self.assets.get(PropRenderer.assetIdForLod(lod));
-        gl.BindVertexArray(mesh.vao);
-        gl.DrawElementsInstanced(gl.TRIANGLES, @intCast(mesh.index_count), gl.UNSIGNED_INT, 0, @intCast(props.len));
-    }
 };
 
 
@@ -2437,23 +2084,6 @@ fn destroyMesh(m: *Mesh) void {
     }
 }
 
-test "procedural tree triangle counts match the LOD budget table" {
-    const alloc = std.testing.allocator;
-    const lods = [_]struct { trunk_sides: usize, cone_sides: usize, cones: usize }{
-        .{ .trunk_sides = 12, .cone_sides = 12, .cones = 5 },
-        .{ .trunk_sides = 8, .cone_sides = 12, .cones = 5 },
-        .{ .trunk_sides = 5, .cone_sides = 12, .cones = 5 },
-    };
-    for (0..3) |i| {
-        var md = try buildTree(alloc, lods[i].trunk_sides, lods[i].cone_sides, lods[i].cones);
-        defer md.deinit(alloc);
-        try std.testing.expectEqual(TREE_PROC_TRIS[i], md.idx.items.len / 3);
-    }
-    var agg = try buildTree(alloc, 12, 12, 5);
-    defer agg.deinit(alloc);
-    try std.testing.expectEqual(TREE_AGGREGATE_TRIS, agg.idx.items.len / 3);
-}
-
 test "imported foliage bends from the canopy base and the trunk stays rigid" {
     const base = windForVertex(true, 0.4, 0.4, 5.0, 0.4);
     const top = windForVertex(true, 5.0, 0.4, 5.0, 0.4);
@@ -2467,67 +2097,6 @@ test "imported foliage bends from the canopy base and the trunk stays rigid" {
     // A zero-height band must not divide by zero.
     const flat = windForVertex(true, 1.0, 1.0, 1.0, 1.0);
     try std.testing.expectApproxEqAbs(@as(f32, 0.30), flat.rigid, 1e-6);
-}
-
-test "tree LOD transition error stays under one pixel at the switch distance" {
-    const alloc = std.testing.allocator;
-
-    // The three LODs differ only in trunk tessellation; cone sides and cone count are identical, so
-    // the canopy must be bit-identical and the only transition error is the trunk silhouette.
-    // LOD thresholds are 220 px (0->1) and 110 px (1->2) for a 6.5 m tree, so the projected scale is
-    // threshold / 6.5 pixels per metre.
-    const lods = [_]struct { trunk_sides: usize, cone_sides: usize, cones: usize }{
-        .{ .trunk_sides = 12, .cone_sides = 12, .cones = 5 },
-        .{ .trunk_sides = 8, .cone_sides = 12, .cones = 5 },
-        .{ .trunk_sides = 5, .cone_sides = 12, .cones = 5 },
-    };
-    const thresholds = [_]f32{ 220.0, 110.0 };
-
-    var meshes: [3]MeshData = undefined;
-    for (0..3) |i| meshes[i] = try buildTree(alloc, lods[i].trunk_sides, lods[i].cone_sides, lods[i].cones);
-    defer for (0..3) |i| meshes[i].deinit(alloc);
-
-    // Canopy: every vertex of the coarse mesh must exist exactly in the finer one.
-    for (0..2) |i| {
-        for (meshes[i + 1].verts.items) |c| {
-            if (c.pos[1] <= 2.21) continue; // trunk rings are at y = 0 and y = 2.2
-            var found = false;
-            for (meshes[i].verts.items) |f| {
-                if (f.pos[1] <= 2.21) continue;
-                if (f.pos[0] == c.pos[0] and f.pos[1] == c.pos[1] and f.pos[2] == c.pos[2]) {
-                    found = true;
-                    break;
-                }
-            }
-            try std.testing.expect(found);
-        }
-    }
-
-    // Trunk: distance from each coarse vertex to the finer ring POLYLINE (surface deviation, not
-    // vertex distance - vertex-to-vertex roughly quadruples the error a viewer can see).
-    for (0..2) |i| {
-        const coarse = meshes[i + 1].verts.items;
-        const fine = meshes[i].verts.items;
-        var worst: f32 = 0.0;
-        for (coarse) |c| {
-            if (c.pos[1] > 2.21 or !(c.col[0] > c.col[1])) continue;
-            var best: f32 = std.math.floatMax(f32);
-            // ring edges: consecutive fine trunk vertices at the same height, cyclic
-            const n = lods[i].trunk_sides;
-            var k: usize = 0;
-            while (k < n) : (k += 1) {
-                const a = ringVertex(fine, c.pos[1], k);
-                const b = ringVertex(fine, c.pos[1], (k + 1) % n);
-                if (a == null or b == null) continue;
-                const d = segDist2(c.pos, a.?, b.?);
-                if (d < best) best = d;
-            }
-            if (best != std.math.floatMax(f32) and best > worst) worst = best;
-        }
-        const px_per_m = thresholds[i] / 6.5;
-        std.debug.print("lod {d}->{d}: worst trunk surface delta {d:.4} m = {d:.2} px at the switch distance\n", .{ i, i + 1, worst, worst * px_per_m });
-        try std.testing.expect(worst * px_per_m <= 1.0);
-    }
 }
 
 /// The k-th trunk vertex at the given ring height, or null if this mesh has no vertex there.

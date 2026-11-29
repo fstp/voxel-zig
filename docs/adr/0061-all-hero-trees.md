@@ -45,13 +45,29 @@ the bucket array lives on `PropRenderer`, not the stack, because 4 x 8 x 2048 pr
 - Visual: the forest reads as one species at every distance; the crown is conical, and the L0/L1/L2/L3
   dissolve is in place. Some far trees thin out where the solid clumps are few — expected at 34 m+.
 
-## Known gaps / follow-ups
+## Follow-up in the same day: the "translucent trees" bug
 
-1. `uploadTrees`, the `Aggregate` struct and its fields are now dead code (nothing calls them). They
-   should be deleted, not left in the file.
-2. The aggregate path being gone, `aggregate_distance` only survives as the old far-field knob and
-   should go with it.
-3. L3's solid clumps are visibly blockier than the cards at the 34 m boundary; the dissolve hides the
-   switch but a slightly denser L3 (say 60 clumps) may be worth the triangles.
-4. No frame-by-frame capture across every boundary yet; the dissolve was verified on stills and by the
-   frame-rate numbers above.
+Trees inside a dissolve window looked faded, as if alpha-blended down. An A/B with the windows off
+(`VOXEL_HERO_TREE_FADE=0.001`) showed the effect is the dissolve itself. The ADR 0060 scheme drew the
+two levels with *complementary* dither coverage, which only works when both levels cover the same
+pixels — these are different meshes, so the pixels one level discarded were not the pixels the other
+covered, and the sky showed through: a translucent green veil over every tree in a window.
+
+Fix: the coarse level is always drawn whole, and the fine level dithers out on top of it. Coverage can
+only grow, never gap. Measured after: no veil in the same crop, 60.7 fps, worst frame 16.83-17.07 ms.
+The ADR 0060 description of complementary coverage is superseded by this paragraph.
+
+## Dead code removed in the same pass
+
+`uploadTrees`, `clearAggregates`, the `Aggregate` struct, `buildTree`, `replaceTreeMeshFromGlb`,
+`assetIdForLod`, `drawLod`, `logTreeStats`, the `tree_lod0/1/2` assets, `tree_instances`,
+`imported_tree*`, `aggregate_*`, `lod_focal`, `force_lod`, `last_lod`, and the two procedural-tree
+tests are gone. `VOXEL_TREE_GLB`, `VOXEL_TREE_AGG`, `VOXEL_TREE_AGG_DIST`, `VOXEL_TREE_FORCE_LOD` and
+`VOXEL_TREE_DEBUG` are gone with them. `zig build` and `zig build test` are green after the removal.
+
+## Remaining follow-ups
+
+1. L3's solid clumps are blockier than the cards at the 34 m boundary; the dissolve hides the switch,
+   not the blockiness. A denser L3 (more clumps) is the knob if it shows.
+2. No frame-by-frame capture across every boundary yet; the dissolve was verified on stills (with and
+   without the windows) and by the frame-rate numbers above.

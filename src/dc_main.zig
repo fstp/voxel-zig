@@ -497,23 +497,6 @@ pub fn main(init: std.process.Init) !void {
     props.uploadBushes(scatter.bushes.items);
     props.uploadSnow(scatter.snow.items);
     props.uploadShore(scatter.shore.items);
-    if (init.environ_map.get("VOXEL_TREE_AGG")) |raw| {
-        if (raw.len > 0 and raw[0] == '0') props.aggregate_distance = 1.0e9;
-    }
-    // Diagnostic: move the near/aggregate boundary to test the swap at a fixed pose. Default 55.
-    if (init.environ_map.get("VOXEL_TREE_AGG_DIST")) |raw| {
-        props.aggregate_distance = std.fmt.parseFloat(f32, std.mem.trim(u8, raw, " \t")) catch props.aggregate_distance;
-    }
-    // ADR 0047 / task 13.1: draw trees from an imported GLB instead of the procedural mesh.
-    if (init.environ_map.get("VOXEL_TREE_GLB")) |path| {
-        if (path.len > 0) {
-            const tris = props.replaceTreeMeshFromGlb(alloc, io, path, 6.5, 2.2) catch |err| blk: {
-                std.debug.print("tree glb: failed to load {s} ({s}); procedural mesh kept\n", .{ path, @errorName(err) });
-                break :blk 0;
-            };
-            if (tris > 0) std.debug.print("tree glb: {s}: {d} triangles, scaled to 6.5 m\n", .{ path, tris });
-        }
-    }
     // Hero prop: draw the nearest scatter rocks from an imported GLB with its albedo + normal map.
     // Off by default; the procedural rock layer is untouched when the flag is absent.
     // ADR 0051: an imported, UV-mapped rock replaces the procedural scatter rock.
@@ -589,6 +572,11 @@ pub fn main(init: std.process.Init) !void {
         props.hero_tree_distance = std.fmt.parseFloat(f32, std.mem.trim(u8, raw, " \t")) catch props.hero_tree_distance;
     }
     props.updateHeroTreeBands();
+    // Diagnostic: dissolve half-width in metres. 0 disables the cross-fade, which is how the
+    // "some trees look half transparent" reports get attributed to the dissolve or to the cards.
+    if (init.environ_map.get("VOXEL_HERO_TREE_FADE")) |raw| {
+        props.hero_tree_fade = std.fmt.parseFloat(f32, std.mem.trim(u8, raw, " \t")) catch props.hero_tree_fade;
+    }
     // Diagnostic: comma-separated band cutoffs, so all three levels and both dissolve windows can be
     // put inside one frame (e.g. VOXEL_HERO_TREE_BANDS=5,8,11 at the forest spawn).
     if (init.environ_map.get("VOXEL_HERO_TREE_BANDS")) |raw| {
@@ -619,13 +607,6 @@ pub fn main(init: std.process.Init) !void {
     if (init.environ_map.get("VOXEL_ARM_BIAS")) |raw| {
         props.arm_rough_bias = std.fmt.parseFloat(f32, std.mem.trim(u8, raw, " \t")) catch props.arm_rough_bias;
     }
-    if (init.environ_map.get("VOXEL_TREE_FORCE_LOD")) |raw| {
-        if (raw.len > 0) {
-            const v = std.fmt.parseInt(u8, raw, 10) catch 255;
-            if (v <= 2) props.force_lod = v;
-        }
-    }
-    props.lod_focal = foliage_anim.focalPixels(@floatFromInt(window.height), camera.fov_y_deg);
     // ADR 0050: triplanar rock detail normals. On by default; VOXEL_ROCK_NORMAL=0 restores the
     // smooth-shaded look, VOXEL_ROCK_NORMAL_STRENGTH tunes it.
     if (init.environ_map.get("VOXEL_ROCK_NORMAL")) |raw| {
@@ -633,39 +614,6 @@ pub fn main(init: std.process.Init) !void {
     }
     if (init.environ_map.get("VOXEL_ROCK_NORMAL_STRENGTH")) |raw| {
         props.rock_nrm_strength = std.fmt.parseFloat(f32, std.mem.trim(u8, raw, " \t")) catch props.rock_nrm_strength;
-    }
-    // ADR 0047: verification aid for the LOD transition error. Prints the nearest trees with the
-    // projected pixel size the LOD chooser uses, so a pose can be placed exactly at a switch.
-    if (init.environ_map.get("VOXEL_TREE_DEBUG")) |raw| {
-        if (raw.len > 0 and raw[0] == '1') {
-            std.debug.print("tree debug: focal {d:.1} px, {d} trees, aggregate cutoff {d:.0} m\n",
-                .{ props.lod_focal, scatter.trees.items.len, props.aggregate_distance });
-            // Top-10 nearest, so the print answers "what LOD has the closest tree" (ADR 0046).
-            const Item = struct { d: f32, x: f32, z: f32, px: f32, lod: u8 };
-            var items: [10]Item = undefined;
-            var n: usize = 0;
-            for (scatter.trees.items) |t| {
-                const dx = t.pos[0] - player.position.x;
-                const dz = t.pos[2] - player.position.z;
-                const d = @sqrt(dx * dx + dz * dz);
-                if (n == items.len and d >= items[n - 1].d) continue;
-                const px = 6.5 * t.scale * props.lod_focal / @max(d, 0.1);
-                const it = Item{ .d = d, .x = t.pos[0], .z = t.pos[2], .px = px, .lod = foliage_anim.lodForPixels(px, 0) };
-                var slot: usize = if (n < items.len) n else items.len - 1;
-                while (slot > 0 and items[slot - 1].d > it.d) : (slot -= 1) {
-                    items[slot] = items[slot - 1];
-                }
-                items[slot] = it;
-                if (n < items.len) n += 1;
-            }
-            var max_lod: u8 = 0;
-            for (items[0..n]) |it| {
-                if (it.lod > max_lod) max_lod = it.lod;
-                std.debug.print("  tree {d:.1} {d:.1} | dist {d:.1} m | {d:.0} px | lod {d}\n",
-                    .{ it.x, it.z, it.d, it.px, it.lod });
-            }
-            std.debug.print("  nearest 10: max lod {d} (aggregate cutoff {d:.0} m)\n", .{ max_lod, props.aggregate_distance });
-        }
     }
     // Trees are all hero geometry now; there is no merged far aggregate to build (ADR 0061).
     props.logAssetStats();
@@ -703,10 +651,9 @@ pub fn main(init: std.process.Init) !void {
     if (init.environ_map.get("VOXEL_STAMP")) |raw| {
         if (raw.len > 0 and raw[0] == '1') renderer.stamp_on = true;
     }
-    // Trees only exist per-tree inside the aggregate cutoff; past it the merged mesh is static.
-    // Fade the per-tree sway to zero at that boundary (rather than the grass/global 94 m cutoff)
-    // so the switch to the static aggregate cannot snap. The imported chain uses the same rule.
-    props.animation_cutoff = @min(animation_cutoff, props.aggregate_distance);
+    // Every tree is drawn per-instance now, so the sway can run to the global cutoff; the old
+    // aggregate snap it was clamped against no longer exists.
+    props.animation_cutoff = animation_cutoff;
     props.animation_fade = @min(animation_fade, 12.0);
     {
         const eye = player.eyePosition();
@@ -762,8 +709,7 @@ pub fn main(init: std.process.Init) !void {
     var last_frame_ns = nowNsIo(io);
     var accumulator: f64 = 0;
     var was_swimming = false;
-    var tree_stats_logged = false;
-    var stream_update_ms: f32 = 0;
+        var stream_update_ms: f32 = 0;
     var stream_dirty: usize = 0;
     var blade_job: blade_stream.Job = .{ .cx = 0, .cz = 0 };
     var props_ready = false;
@@ -1214,10 +1160,6 @@ pub fn main(init: std.process.Init) !void {
         q_grass.end();
         q_props.begin();
         props.drawTrees(vp, camera.position, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow, scatter.trees.items);
-        if (!tree_stats_logged) {
-            props.logTreeStats();
-            tree_stats_logged = true;
-        }
         props.drawRocksWithHero(alloc, vp, camera.position, player.forward(), lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow);
         props.drawBushes(vp, camera.position, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow);
         props.drawSnow(vp, camera.position, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow);
