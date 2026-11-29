@@ -68,6 +68,12 @@ def parse_args():
     # barely move the bark count (measured 37-39k at radial 3-6, res 0-2), so a cheaper level needs
     # decimation. Leaves must not be decimated: their cards are two triangles each.
     p.add_argument("--decimate", type=float, default=1.0)
+    # Crown taper: x/z shrink linearly towards the top, so the silhouette is a cone rather than
+    # a barrel. This is what makes a hero tree read as the same species as the low-poly tiers.
+    p.add_argument("--taper", type=float, default=0.0)
+    # Solid leaf clumps instead of alpha cards: no texture, no alpha test, and the geometry
+    # can be merged into the far aggregate like any other opaque mesh. For L3 only.
+    p.add_argument("--leaf-solid", action="store_true")
     return p.parse_args(argv)
 
 
@@ -165,7 +171,27 @@ def leaf_material(tex_path):
     return mat
 
 
-def leaf_card(size, mat):
+def leaf_material_solid():
+    mat = bpy.data.materials.new("leaf")
+    mat.use_nodes = True
+    bsdf = mat.node_tree.nodes["Principled BSDF"]
+    # Approximate the atlas green, so a solid LOD matches the carded levels tonally.
+    bsdf.inputs["Base Color"].default_value = (0.085, 0.235, 0.075, 1.0)
+    bsdf.inputs["Roughness"].default_value = 0.85
+    bsdf.inputs["Metallic"].default_value = 0.0
+    return mat
+
+
+def leaf_card(size, mat, solid=False):
+    if solid:
+        # Ico clump: 20 opaque triangles that read as a canopy blob at 32-55 m.
+        bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=1, radius=0.5 * size, location=(0, 0, 0))
+        ob = bpy.context.object
+        ob.name = "leaf_clump"
+        ob.data.materials.clear()
+        ob.data.materials.append(mat)
+        ob.hide_render = True
+        return ob
     me = bpy.data.meshes.new("leaf_card")
     h = size * 0.5
     me.from_pydata(
@@ -236,10 +262,10 @@ def main():
 
     ob = build_tree(args)
     bark = bark_material()
-    leaf = leaf_material(args.leaf_tex)
+    leaf = leaf_material_solid() if args.leaf_solid else leaf_material(args.leaf_tex)
     ob.data.materials.append(bark)
 
-    card = leaf_card(args.card_size, leaf)
+    card = leaf_card(args.card_size, leaf, solid=args.leaf_solid)
     distribute_leaves(
         ob,
         leaf_object=card,
@@ -288,6 +314,19 @@ def main():
     leaf_tris = len(leaves_me.loop_triangles)
 
     out = args.out
+    if args.taper > 0.0:
+        hi = max(v.co.y for v in bark_me.vertices) or 1.0
+        for me in (bark_me, leaves_me):
+            for v in me.vertices:
+                f = max(0.05, 1.0 - args.taper * (v.co.y / hi))
+                v.co.x *= f
+                v.co.z *= f
+        bark_me.update()
+        leaves_me.update()
+        bark_me.calc_loop_triangles()
+        leaves_me.calc_loop_triangles()
+        bark_tris = len(bark_me.loop_triangles)
+        leaf_tris = len(leaves_me.loop_triangles)
     if args.decimate < 1.0:
         mod = bark_ob.modifiers.new("lod_decimate", "DECIMATE")
         mod.decimate_type = "COLLAPSE"

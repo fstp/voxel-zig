@@ -1,0 +1,17 @@
+{
+  "species": "pine",
+  "seed": 42,
+  "radial": 4,
+  "smooth": 1,
+  "res": 1,
+  "leaf_density": 12.0,
+  "leaf_scale": 1.1,
+  "dims": [
+    5.386,
+    7.117,
+    14.462
+  ],
+  "bark_tris": 2112,
+  "leaf_tris": 740,
+  "total_tris": 2852
+}

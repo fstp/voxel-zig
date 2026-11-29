@@ -562,6 +562,10 @@ pub fn main(init: std.process.Init) !void {
                 .bark = init.environ_map.get("VOXEL_HERO_TREE_L2_BARK") orelse "assets/trees/pine_hero_l2_bark.glb",
                 .leaf = init.environ_map.get("VOXEL_HERO_TREE_L2_LEAVES") orelse "assets/trees/pine_hero_l2_leaves.glb",
             },
+            .{
+                .bark = init.environ_map.get("VOXEL_HERO_TREE_L3_BARK") orelse "assets/trees/pine_hero_l3_bark.glb",
+                .leaf = init.environ_map.get("VOXEL_HERO_TREE_L3_LEAVES") orelse "assets/trees/pine_hero_l3_leaves.glb",
+            },
         };
         var levels_loaded: usize = 0;
         for (levels, 0..) |lp, level| {
@@ -663,13 +667,7 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("  nearest 10: max lod {d} (aggregate cutoff {d:.0} m)\n", .{ max_lod, props.aggregate_distance });
         }
     }
-    try props.uploadTrees(
-        alloc,
-        scatter.trees.items,
-        @floatFromInt(patch_origin * @as(i32, @intCast(CHUNK))),
-        @floatFromInt(patch_origin_z * @as(i32, @intCast(CHUNK))),
-        @floatFromInt(PATCH * @as(i32, @intCast(CHUNK))),
-    );
+    // Trees are all hero geometry now; there is no merged far aggregate to build (ADR 0061).
     props.logAssetStats();
 
     // Wind is only worth paying for while its projected displacement can be seen. Use a
@@ -1092,13 +1090,6 @@ pub fn main(init: std.process.Init) !void {
                     props.uploadBushes(scatter.bushes.items);
                     props.uploadSnow(scatter.snow.items);
                     props.uploadShore(scatter.shore.items);
-                    try props.uploadTrees(
-                        alloc,
-                        scatter.trees.items,
-                        @floatFromInt(patch_origin * @as(i32, @intCast(CHUNK))),
-                        @floatFromInt(patch_origin_z * @as(i32, @intCast(CHUNK))),
-                        @floatFromInt(PATCH * @as(i32, @intCast(CHUNK))),
-                    );
                     const pmx = @as(f32, @floatFromInt(patch_origin * @as(i32, @intCast(CHUNK)))) + 128.0;
                     const pmz = @as(f32, @floatFromInt(patch_origin_z * @as(i32, @intCast(CHUNK)))) + 128.0;
                     grass.field_centre = .{ pmx, pmz };

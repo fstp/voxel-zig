@@ -697,7 +697,7 @@ const MAX_AGGREGATES: usize = 64;
 const MAX_AGG_TREES: usize = 32;
 
 /// Hero tree LOD chain (task 15.7). Three levels is what the generator produces: full, mid, low.
-pub const HERO_TREE_LEVELS: usize = 3;
+pub const HERO_TREE_LEVELS: usize = 4;
 /// Dither quantisation steps for the cross-fade. More steps is a smoother dissolve; each step that
 /// has a tree in it costs one draw call per mesh, and only ~20 trees are ever in the tier.
 pub const DITHER_STEPS: usize = 8;
@@ -707,6 +707,9 @@ pub const HeroTreeLevel = struct {
     leaf: Mesh = .{},
     bark_tris: usize = 0,
     leaf_tris: usize = 0,
+    /// No leaf texture: the leaf geometry is solid clumps merged into `bark`, so the level draws as
+    /// one opaque mesh. That is what lets the far level feed the merged aggregate.
+    solid: bool = false,
 };
 
 /// Triangle counts of `buildTree` at the three LOD settings in `init`, and of the mesh the
@@ -816,20 +819,26 @@ pub const PropRenderer = struct {
     /// Hero trees (task 15.6/15.7): up to three levels generated from the same Modular Tree seed,
     /// each a bark mesh plus its leaf cards. Level 0 is the committed 59k-triangle spruce; L1/L2 cut
     /// branch density and leaf count, and the bands cross-fade them with a dithered dissolve.
-    hero_tree: [HERO_TREE_LEVELS]HeroTreeLevel = .{ .{}, .{}, .{} },
+    hero_tree: [HERO_TREE_LEVELS]HeroTreeLevel = .{ .{}, .{}, .{}, .{} },
     hero_tree_levels: usize = 0,
     /// Metres at which each level ends. Set from the level count when the last level loads.
-    hero_tree_bands: [HERO_TREE_LEVELS]f32 = .{ HERO_TREE_DISTANCE, HERO_TREE_DISTANCE, HERO_TREE_DISTANCE },
+    hero_tree_bands: [HERO_TREE_LEVELS]f32 = .{ HERO_TREE_DISTANCE, HERO_TREE_DISTANCE, HERO_TREE_DISTANCE, HERO_TREE_DISTANCE },
     /// Half-width of the dissolve window either side of a band boundary.
     hero_tree_fade: f32 = 2.0,
     hero_tree_leaf_tex: u32 = 0,
     hero_tree_leaf_size: [2]u32 = .{ 0, 0 },
-    hero_tree_instances: [HERO_TREE_LEVELS]u32 = .{ 0, 0, 0 },
+    /// Geometry of the cheapest solid level, used as the source mesh for the merged far aggregate
+    /// when the procedural tree is gone.
+    hero_tree_agg: MeshData = .{},
+    hero_tree_instances: [HERO_TREE_LEVELS]u32 = .{ 0, 0, 0, 0 },
     hero_tree_ready: bool = false,
     hero_tree_count: usize = 0,
     hero_tree_idx: [HERO_TREES]usize = undefined,
     hero_tree_props: [HERO_TREES]Prop = undefined,
     hero_tree_dist: [HERO_TREES]f32 = undefined,
+    /// Per-frame (level, dither step) buckets. A field, not a local: 4 levels x 8 steps x 512 props
+    /// is ~400 KB, which has no business on a stack frame.
+    hero_buckets: HeroBuckets = .{},
     hero_tree_sel_valid: bool = false,
     hero_tree_sel_eye: Vec3 = Vec3.init(0, 0, 0),
     /// Metres. `HERO_TREE_DISTANCE` unless VOXEL_HERO_TREE_DISTANCE moves it, which is how the
@@ -995,6 +1004,7 @@ pub const PropRenderer = struct {
         self.rocks.deinit(alloc);
         self.hero_rest.deinit(alloc);
         self.imported_tree.deinit(alloc);
+        self.hero_tree_agg.deinit(alloc);
         self.clearAggregates();
         if (self.hero_mesh.vao != 0) destroyMesh(&self.hero_mesh);
         if (self.hero_instances != 0) gl.DeleteBuffers(1, @ptrCast(&self.hero_instances));
@@ -1309,11 +1319,37 @@ pub const PropRenderer = struct {
         }
         try leaf_md.idx.appendSlice(alloc, leaf_glb.idx.items);
 
+        const bark_tris_count = bark_md.idx.items.len / 3;
+        const leaf_tris_count = leaf_md.idx.items.len / 3;
+        // No leaf texture means the leaves are solid clumps (--leaf-solid): fold them into the bark
+        // mesh with palette colours so the level is one opaque mesh. That is what lets the far level
+        // feed the merged aggregate, which has no texture path of its own.
+        const solid = leaf_glb.albedo == null;
+        if (solid) {
+            const base: u32 = @intCast(bark_md.verts.items.len);
+            for (leaf_md.verts.items) |*v| {
+                v.col = palette.mapLinear("leaf", v.col);
+            }
+            try bark_md.verts.appendSlice(alloc, leaf_md.verts.items);
+            for (leaf_md.idx.items) |i| try bark_md.idx.append(alloc, base + i);
+            leaf_md.deinit(alloc);
+            leaf_md = MeshData{};
+        }
+
         if (self.hero_tree_instances[level] == 0) gl.GenBuffers(1, @ptrCast(&self.hero_tree_instances[level]));
         if (self.hero_tree[level].bark.vao != 0) destroyMesh(&self.hero_tree[level].bark);
         if (self.hero_tree[level].leaf.vao != 0) destroyMesh(&self.hero_tree[level].leaf);
         self.hero_tree[level].bark = try uploadMesh(alloc, &bark_md, self.hero_tree_instances[level]);
-        self.hero_tree[level].leaf = try uploadMesh(alloc, &leaf_md, self.hero_tree_instances[level]);
+        self.hero_tree[level].solid = solid;
+        if (!solid) {
+            self.hero_tree[level].leaf = try uploadMesh(alloc, &leaf_md, self.hero_tree_instances[level]);
+        } else if (level + 1 == HERO_TREE_LEVELS) {
+            // The cheapest level doubles as the aggregate source: move its geometry (already world-
+            // free, palette-coloured, opaque) into the field buildAggregates merges from.
+            self.hero_tree_agg.deinit(alloc);
+            self.hero_tree_agg = bark_md;
+            bark_md = MeshData{};
+        }
 
         stb.stbi_set_flip_vertically_on_load(0);
         // One atlas for the whole chain: every level embeds the same image, so the first level that
@@ -1324,8 +1360,8 @@ pub const PropRenderer = struct {
             }
         }
         gl.BindTexture(gl.TEXTURE_2D, 0);
-        self.hero_tree[level].bark_tris = bark_md.idx.items.len / 3;
-        self.hero_tree[level].leaf_tris = leaf_md.idx.items.len / 3;
+        self.hero_tree[level].bark_tris = bark_tris_count;
+        self.hero_tree[level].leaf_tris = leaf_tris_count;
         self.hero_tree_levels = @max(self.hero_tree_levels, level + 1);
         self.hero_tree_ready = true;
         self.hero_tree_sel_valid = false;
@@ -1352,18 +1388,25 @@ pub const PropRenderer = struct {
                 self.hero_tree_bands[0] = @min(16.0, self.hero_tree_distance);
                 self.hero_tree_bands[1] = self.hero_tree_distance;
             },
-            else => {
+            3 => {
                 self.hero_tree_bands[0] = @min(14.0, self.hero_tree_distance);
                 self.hero_tree_bands[1] = @min(24.0, self.hero_tree_distance);
                 self.hero_tree_bands[2] = self.hero_tree_distance;
             },
+            else => {
+                self.hero_tree_bands[0] = @min(12.0, self.hero_tree_distance);
+                self.hero_tree_bands[1] = @min(22.0, self.hero_tree_distance);
+                self.hero_tree_bands[2] = @min(34.0, self.hero_tree_distance);
+                self.hero_tree_bands[3] = self.hero_tree_distance;
+            },
         }
         if (self.hero_tree_levels > 0) {
-            std.debug.print("hero tree bands: {d} level(s), L0 < {d:.0} m, L1 < {d:.0} m, L2 < {d:.0} m, fade +/-{d:.1} m\n", .{
+            std.debug.print("hero tree bands: {d} level(s), {d:.0}/{d:.0}/{d:.0}/{d:.0} m, fade +/-{d:.1} m\n", .{
                 self.hero_tree_levels,
                 self.hero_tree_bands[0],
                 self.hero_tree_bands[1],
                 self.hero_tree_bands[2],
+                self.hero_tree_bands[3],
                 self.hero_tree_fade,
             });
         }
@@ -1469,15 +1512,16 @@ pub const PropRenderer = struct {
         }
     };
 
-    fn fillHeroBuckets(self: *const PropRenderer, buckets: *HeroBuckets) void {
+    fn fillHeroBuckets(self: *PropRenderer) void {
+        self.hero_buckets.counts = std.mem.zeroes(@TypeOf(self.hero_buckets.counts));
         for (0..self.hero_tree_count) |k| {
             const p = self.hero_tree_props[k];
             const f = self.heroFadeFor(self.hero_tree_dist[k]);
             if (f.u <= 0.0) {
-                buckets.add(f.fine, 1.0, p);
+                self.hero_buckets.add(f.fine, 1.0, p);
             } else {
-                buckets.add(f.fine, 1.0 - f.u, p);
-                buckets.add(f.coarse, f.u, p);
+                self.hero_buckets.add(f.fine, 1.0 - f.u, p);
+                self.hero_buckets.add(f.coarse, f.u, p);
             }
         }
     }
@@ -1487,8 +1531,8 @@ pub const PropRenderer = struct {
     /// one instanced draw, and the dither makes the boundary a dissolve rather than a switch.
     fn drawHeroTrees(self: *PropRenderer) void {
         if (!self.hero_tree_ready or self.hero_tree_count == 0) return;
-        var buckets = HeroBuckets{};
-        self.fillHeroBuckets(&buckets);
+        self.fillHeroBuckets();
+        const buckets = &self.hero_buckets;
         const leaf_ready = self.hero_tree_leaf_tex != 0;
         if (leaf_ready) {
             self.shader.setInt("u_albedo_tex", 3);
@@ -1527,8 +1571,8 @@ pub const PropRenderer = struct {
     /// tree does not cast a solid one.
     fn drawHeroTreesDepth(self: *PropRenderer, view_projection: Mat4, time: f32, eye: Vec3) void {
         if (!self.hero_tree_ready or self.hero_tree_count == 0) return;
-        var buckets = HeroBuckets{};
-        self.fillHeroBuckets(&buckets);
+        self.fillHeroBuckets();
+        const buckets = &self.hero_buckets;
         self.depth_shader.use();
         self.depth_shader.setMat4("u_view_proj", view_projection.m);
         self.depth_shader.setFloat("u_time", time);
@@ -1580,9 +1624,9 @@ pub const PropRenderer = struct {
     /// Hero trees (task 15.6). The imported bark is ~42k triangles, so unlike the rocks this is a
     /// slot count first: 20 trees is ~840k bark plus ~190k leaf triangles, which the props pass
     /// pays only for the ring where a leaf card is wider than a few pixels.
-    pub const HERO_TREES: usize = 20;
-    /// Metres. Beyond this a tree keeps the procedural mesh even if slots are free.
-    pub const HERO_TREE_DISTANCE: f32 = 32.0;
+    pub const HERO_TREES: usize = 2048;
+    /// Metres. Every tree inside this draws hero geometry; past it the merged aggregate takes over.
+    pub const HERO_TREE_DISTANCE: f32 = 4096.0;
 
     /// Promotes the HERO_ROCKS scatter rocks nearest the eye (and in front of it) to the imported
     /// mesh and leaves every other rock on the procedural path, reusing the rock instance buffer
@@ -1803,10 +1847,11 @@ pub const PropRenderer = struct {
         if (cell_count == 0) return;
 
         var procedural_src: MeshData = undefined;
-        const use_import = self.imported_tree_valid and self.imported_tree_aggregate;
-        if (!use_import) procedural_src = try buildTree(alloc, 12, 12, 5);
-        defer if (!use_import) procedural_src.deinit(alloc);
-        const src: *const MeshData = if (use_import) &self.imported_tree else &procedural_src;
+        const use_hero = self.hero_tree_agg.verts.items.len > 0;
+        const use_import = !use_hero and self.imported_tree_valid and self.imported_tree_aggregate;
+        if (!use_hero and !use_import) procedural_src = try buildTree(alloc, 12, 12, 5);
+        defer if (!use_hero and !use_import) procedural_src.deinit(alloc);
+        const src: *const MeshData = if (use_hero) &self.hero_tree_agg else if (use_import) &self.imported_tree else &procedural_src;
         // One mesh and one instance buffer for every far cell (ADR 0042): 45 cells used to be 45
         // draw calls in the main pass and 45 more in each shadow cascade. The cells are static for
         // the life of a patch, so nothing is lost by concatenating them; the merged vertices are
@@ -1847,7 +1892,7 @@ pub const PropRenderer = struct {
         self.aggregate_tree_count = merged_trees;
         std.debug.print("aggregate: {d} cells merged into 1 draw, {d} trees, {d} verts, {d} indices ({s} source)\n", .{
             cells_used, merged_trees, merged.verts.items.len, merged.idx.items.len,
-            if (use_import) "imported" else "procedural",
+            if (use_hero) "hero L3" else if (use_import) "imported" else "procedural",
         });
         std.debug.print(
             "trees: {d} total, {d} merged into {d} aggregate instances (cutoff {d:.0} m)\n",
@@ -1868,27 +1913,8 @@ pub const PropRenderer = struct {
     /// a wrong self-shadow.
     pub fn drawTreesDepth(self: *PropRenderer, view_projection: Mat4, time: f32, trees: []const Prop, eye: Vec3) void {
         if (trees.len == 0) return;
-        const cutoff2 = self.aggregate_distance * self.aggregate_distance;
-        var near: [MAX_TREE_STATE]Prop = undefined;
-        var near_count: usize = 0;
-        for (trees, 0..) |t, i| {
-            if (self.isHeroTree(i)) continue; // drawn by drawHeroTreesDepth with its alpha test
-            const dx = t.pos[0] - self.aggregate_center_x;
-            const dz = t.pos[2] - self.aggregate_center_z;
-            if (dx * dx + dz * dz > cutoff2) continue;
-            if (near_count >= MAX_TREE_STATE) break;
-            near[near_count] = t;
-            near_count += 1;
-        }
-        if (near_count > 0) {
-            gl.BindBuffer(gl.ARRAY_BUFFER, self.tree_instances[0]);
-            gl.BufferData(gl.ARRAY_BUFFER, @intCast(near_count * @sizeOf(Prop)), &near, gl.STATIC_DRAW);
-            self.drawDepthMesh(self.assets.get(.tree_lod0), self.tree_instances[0], near_count, view_projection, time, eye);
-        }
+        // Same geometry as the colour pass: hero levels with the same dissolve and alpha test.
         self.drawHeroTreesDepth(view_projection, time, eye);
-        for (self.aggregates[0..self.aggregate_count]) |*a| {
-            self.drawDepthMesh(&a.mesh, a.instance_vbo, 1, view_projection, time, eye);
-        }
     }
 
     pub fn drawRocksDepth(self: *PropRenderer, view_projection: Mat4, time: f32, eye: Vec3) void {
@@ -1949,62 +1975,13 @@ pub const PropRenderer = struct {
     ) void {
         if (trees.len == 0) return;
         self.updateHeroTreeSelection(trees, eye);
-        var l0: [MAX_PER_LOD]Prop = undefined;
-        var l1: [MAX_PER_LOD]Prop = undefined;
-        var l2: [MAX_PER_LOD]Prop = undefined;
-        var n0: usize = 0;
-        var n1: usize = 0;
-        var n2: usize = 0;
-        const cutoff2 = self.aggregate_distance * self.aggregate_distance;
-        for (trees, 0..) |t, i| {
-            if (self.isHeroTree(i)) continue; // drawn from the imported bark+leaf meshes below
-            const adx = t.pos[0] - self.aggregate_center_x;
-            const adz = t.pos[2] - self.aggregate_center_z;
-            if (adx * adx + adz * adz > cutoff2) continue; // represented by an aggregate cell
-            const dx = t.pos[0] - eye.x;
-            const dz = t.pos[2] - eye.z;
-            const distance = @sqrt(dx * dx + dz * dz);
-            const pixels = 6.5 * t.scale * self.lod_focal / @max(distance, 0.1);
-            const prev: u8 = if (i < MAX_TREE_STATE) self.last_lod[i] else 255;
-            const lod = self.force_lod orelse animation.lodForPixels(pixels, prev);
-            if (i < MAX_TREE_STATE) self.last_lod[i] = lod;
-            switch (lod) {
-                0 => if (n0 < MAX_PER_LOD) {
-                    l0[n0] = t;
-                    n0 += 1;
-                },
-                1 => if (n1 < MAX_PER_LOD) {
-                    l1[n1] = t;
-                    n1 += 1;
-                },
-                2 => if (n2 < MAX_PER_LOD) {
-                    l2[n2] = t;
-                    n2 += 1;
-                },
-                // No tier beyond LOD2: aggregation at 55 m (where a tree is still ~177 px) takes
-                // over first, so the old impostor tier was unreachable (ADR 0046, task 14.5).
-                else => if (n2 < MAX_PER_LOD) {
-                    l2[n2] = t;
-                    n2 += 1;
-                },
-            }
-        }
-
         self.begin(view_projection, eye, sun_dir, sun_colour, ambient_sky, ambient_ground, fog_colour, fog_sun, fog_density, fog_height, fog_base, time, shadow);
-        self.drawLod(0, l0[0..n0], time);
-        self.drawLod(1, l1[0..n1], time);
-        self.drawLod(2, l2[0..n2], time);
+        // Every tree inside the aggregate cutoff is hero geometry (ADR 0061). There is no procedural
+        // tier left: the chain's bands pick the level and dissolve across their boundaries.
         self.drawHeroTrees();
-
-        self.last_tree_instances = n0 + n1 + n2 + self.hero_tree_count;
-        self.last_lod_counts = .{ n0, n1, n2, 0 };
+        self.last_tree_instances = self.hero_tree_count;
+        self.last_lod_counts = .{ 0, 0, 0, 0 };
         self.last_aggregate_instances = 0;
-        // One merged aggregate now; the loop stays so a future split needs no call-site change.
-        for (self.aggregates[0..self.aggregate_count]) |*a| {
-            gl.BindVertexArray(a.mesh.vao);
-            gl.DrawElementsInstanced(gl.TRIANGLES, @intCast(a.mesh.index_count), gl.UNSIGNED_INT, 0, 1);
-            self.last_aggregate_instances += 1;
-        }
     }
 
 
