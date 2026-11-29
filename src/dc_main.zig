@@ -300,6 +300,17 @@ pub fn main(init: std.process.Init) !void {
     const fog_density: f32 = 0.0045;
     const fog_height: f32 = 20.0;
     const fog_base: f32 = 30.0;
+    // The distance veil: a MAXIMUM optical depth reached about 170 m past `fog_veil_start`, so the
+    // far field converges to one haze value instead of fading to white (ADR 0072). The height layer
+    // alone leaves 73% contrast at the 256 m patch edge, which is what made the world end in a line.
+    var fog_veil: f32 = 2.6;
+    if (init.environ_map.get("VOXEL_FOG_VEIL")) |raw| {
+        fog_veil = std.fmt.parseFloat(f32, raw) catch fog_veil;
+    }
+    var fog_veil_start: f32 = 70.0;
+    if (init.environ_map.get("VOXEL_FOG_VEIL_START")) |raw| {
+        fog_veil_start = std.fmt.parseFloat(f32, raw) catch fog_veil_start;
+    }
 
     var all_verts: std.ArrayList(dcw.Vertex) = .empty;
     defer all_verts.deinit(alloc);
@@ -1405,6 +1416,21 @@ pub fn main(init: std.process.Init) !void {
         }.f;
         const fog_col = Vec3.init(encode(ramp.horizon.x), encode(ramp.horizon.y), encode(ramp.horizon.z));
         const fog_sun = Vec3.init(encode(ramp.sun.x), encode(ramp.sun.y), encode(ramp.sun.z));
+        // The aerial-perspective in-scatter needs the zenith in the same display space, and the veil
+        // parameters. Set once per frame on every surface renderer (ADR 0072).
+        const fog_zenith = Vec3.init(encode(ramp.zenith.x), encode(ramp.zenith.y), encode(ramp.zenith.z));
+        renderer.atmos_zenith = fog_zenith;
+        renderer.fog_veil = fog_veil;
+        renderer.fog_veil_start = fog_veil_start;
+        grass.atmos_zenith = fog_zenith;
+        grass.fog_veil = fog_veil;
+        grass.fog_veil_start = fog_veil_start;
+        props.atmos_zenith = fog_zenith;
+        props.fog_veil = fog_veil;
+        props.fog_veil_start = fog_veil_start;
+        water.atmos_zenith = fog_zenith;
+        water.fog_veil = fog_veil;
+        water.fog_veil_start = fog_veil_start;
         q_terrain.begin();
         renderer.draw(
             vp,

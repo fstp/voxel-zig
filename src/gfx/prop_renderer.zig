@@ -12,6 +12,7 @@ const rock_nrm_jpeg = @embedFile("rock030_nrm_512.jpg");
 var size_tmp: [2]u32 = .{ 0, 0 };
 
 const gl = @import("gl");
+const atmo = @import("atmosphere.zig");
 const Shader = @import("shader.zig").Shader;
 const Mat4 = @import("../math/mat4.zig").Mat4;
 const Vec3 = @import("../math/vec.zig").Vec3;
@@ -347,6 +348,9 @@ const fragment_src: [:0]const u8 =
     \\uniform float u_fog_density;
     \\uniform float u_fog_height;
     \\uniform float u_fog_base;
+    \\uniform vec3 u_zenith;        // sky zenith colour, display space: the in-scatter hue
+    \\uniform float u_fog_veil;     // extinction of the distance veil, per block
+    \\uniform float u_fog_veil_start; // distance where the veil begins, blocks
     \\uniform sampler2D u_rock_tex0;
     \\uniform sampler2D u_rock_tex1;
     \\uniform sampler2D u_rock_tex2;
@@ -574,16 +578,11 @@ const fragment_src: [:0]const u8 =
     \\    vec3 c = albedo * (amb * 2.0 + u_sun_colour * ndl * 0.85 * shadow) * 0.20 + spec;
     \\    c = clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);
     \\    vec3 outc = pow(max(c, 0.0), vec3(0.4545));
-    \\    vec3 ray = v_world - u_eye;
-    \\    float dist = length(ray);
-    \\    float H = max(u_fog_height, 1.0);
-    \\    float k = ray.y / H;
-    \\    float d0 = u_fog_density * exp(-(u_eye.y - u_fog_base) / H);
-    \\    float tau = abs(k) > 1e-4 ? d0 * dist * (1.0 - exp(-k)) / k : d0 * dist;
-    \\    float fog = 1.0 - exp(-max(tau, 0.0));
-    \\    float sun_amt = pow(max(dot(normalize(ray), u_sun_dir), 0.0), 6.0);
-    \\    vec3 fogc = mix(u_fog_colour, u_fog_sun, 0.15 + 0.55 * sun_amt);
-    \\    outc = mix(outc, fogc, fog);
+    \\    // Aerial perspective (ADR 0072): height layer + distance veil, in-scatter from the sky
+    \\    // itself, so this surface dissolves into what is behind it instead of into a flat colour.
+    \\    outc = applyAerial(outc, u_eye, v_world, normalize(v_world - u_eye), u_sun_dir, u_zenith,
+    \\                      u_fog_colour, u_fog_sun, u_fog_density, u_fog_height, u_fog_base,
+    \\                      u_fog_veil, u_fog_veil_start);
     \\    frag = vec4(outc, 1.0);
     \\}
 ;
@@ -749,6 +748,11 @@ pub const AssetRegistry = struct {
 };
 
 pub const PropRenderer = struct {
+    /// Atmosphere for the aerial-perspective composite (ADR 0072): the sky's zenith colour in
+    /// display space, and the distance veil that dissolves the patch edge. Set per frame.
+    atmos_zenith: Vec3 = .{ .x = 0.30, .y = 0.45, .z = 0.70 },
+    fog_veil: f32 = 2.6,
+    fog_veil_start: f32 = 70.0,
     shader: Shader,
     depth_shader: Shader,
     assets: AssetRegistry = .{},
@@ -856,7 +860,11 @@ pub const PropRenderer = struct {
     animation_fade: f32 = 15.0,
 
     pub fn init(alloc: std.mem.Allocator) !PropRenderer {
-        var shader = try Shader.init(vertex_src, fragment_src);
+        // The aerial-perspective helpers live in one shared snippet, spliced in after #version.
+        // A temporary buffer at init only; the shader object owns the compiled program.
+        const frag_src = try atmo.withAtmosphere(std.heap.page_allocator, fragment_src);
+        defer std.heap.page_allocator.free(frag_src);
+        var shader = try Shader.init(vertex_src, frag_src);
         errdefer shader.deinit();
         var depth_shader = try Shader.init(vertex_src, depth_fragment_src);
         errdefer depth_shader.deinit();
@@ -2009,6 +2017,9 @@ pub const PropRenderer = struct {
         self.shader.setFloat("u_fog_density", fog_density);
         self.shader.setFloat("u_fog_height", fog_height);
         self.shader.setFloat("u_fog_base", fog_base);
+        self.shader.setVec3("u_zenith", .{ self.atmos_zenith.x, self.atmos_zenith.y, self.atmos_zenith.z });
+        self.shader.setFloat("u_fog_veil", self.fog_veil);
+        self.shader.setFloat("u_fog_veil_start", self.fog_veil_start);
         self.shader.setFloat("u_time", time);
         self.shader.setFloat("u_anim_cutoff", self.animation_cutoff);
         self.shader.setFloat("u_anim_fade", self.animation_fade);

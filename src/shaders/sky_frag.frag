@@ -14,6 +14,7 @@ uniform float u_cloud_bottom;
 uniform float u_cloud_top;
 uniform vec3 u_cloud_light;    // sun colour at cloud height
 uniform float u_atmosphere;    // 0 off, 1 on: horizon haze + Mie glow (ADR 0021)
+uniform float u_time_clouds;   // seconds, the clock the high decks advect with
 in vec2 v_ndc;
 out vec4 f_colour;
 
@@ -39,6 +40,22 @@ float vnoise(vec3 x) {
         mix(mix(hash31(i + vec3(0,0,1)), hash31(i + vec3(1,0,1)), f.x),
             mix(hash31(i + vec3(0,1,1)), hash31(i + vec3(1,1,1)), f.x), f.y),
         f.z);
+}
+
+// Cheap fbm over the value noise, plus a 3-component version for domain warping.
+float fbm(vec3 p) {
+    float v = 0.0;
+    float a = 0.5;
+    for (int i = 0; i < 4; ++i) {
+        v += a * vnoise(p);
+        p *= 2.03;
+        a *= 0.5;
+    }
+    return v;
+}
+
+vec3 fbm3(vec3 p) {
+    return vec3(fbm(p), fbm(p + vec3(5.2, 1.3, 7.7)), fbm(p + vec3(11.4, 3.1, 2.7)));
 }
 
 float cloudDensity(vec3 p) {
@@ -111,6 +128,83 @@ vec4 clouds(vec3 dir) {
     return vec4(scattered, transmittance);
 }
 
+// ---------------------------------------------------------------- cloud decks
+// Three tiers, because one fuzzy layer is what makes a sky read as a backdrop:
+//  - cirrus: thin, streaky, high, advected fast along the wind;
+//  - altocumulus: a broken band of small puffs at mid height;
+//  - the volumetric deck below (cumulus) stays as it was.
+// All three are cheap: two or three noise octaves, no marching.
+
+float cirrus(vec3 dir, float t) {
+    if (dir.y < 0.02) return 0.0;
+    // Project onto a high plane; the higher the deck, the flatter it looks.
+    vec2 p = dir.xz / max(dir.y, 0.02) * 900.0;
+    vec2 q = p * 0.0016 + vec2(t * 0.010, t * 0.004);
+    // Stretch along the wind: cirrus is sheared into streaks, so the noise is sampled
+    // with x compressed far more than y.
+    float n = fbm(vec3(q.x * 3.2, q.y * 0.55, 0.0));
+    float n2 = fbm(vec3(q.x * 7.0, q.y * 1.4, 4.0));
+    float streak = smoothstep(0.56, 0.80, n * 0.72 + n2 * 0.28);
+    // Fade out toward the horizon and where the deck would be behind the mountains.
+    return streak * smoothstep(0.05, 0.30, dir.y) * 0.48;
+}
+
+float altocumulus(vec3 dir, float t) {
+    if (dir.y < 0.03) return 0.0;
+    vec2 p = dir.xz / max(dir.y, 0.03) * 420.0;
+    vec2 q = p * 0.0042 + vec2(t * 0.012, -t * 0.005);
+    vec3 w = fbm3(vec3(q, 7.0));
+    float d = fbm(vec3(q.x * 2.4 + w.x * 0.6, q.y * 2.4 + w.y * 0.6, 2.0));
+    float cells = smoothstep(0.46, 0.68, d);
+    // Break the band up into patches rather than an even sheet.
+    float band = smoothstep(0.20, 0.45, dir.y) * (1.0 - smoothstep(0.55, 0.85, dir.y));
+    return cells * band * 0.42;
+}
+
+
+// Far range: the outer patches end a few hundred metres out, and a horizon that stops is what makes
+// a world feel like a diorama. This draws two fog-tinted ridge silhouettes beyond the draw distance,
+// from noise only: no geometry, no patches, and it costs a handful of noise samples per sky pixel.
+float ridgeHeight(float az, float seed, float freq) {
+    // Azimuth is periodic, so build the ridge from a couple of sines of the angle itself rather than
+    // from x/z noise, which would seam at the wrap.
+    float a = az;
+    float r = 0.0;
+    r += sin(a * 3.0 + seed) * 0.5;
+    r += sin(a * 7.0 + seed * 2.3) * 0.28;
+    r += sin(a * 13.0 + seed * 3.7) * 0.14;
+    r += sin(a * 31.0 + seed * 5.1) * 0.07;
+    r = r * 0.5 + 0.5;
+    // Fold into peaks the same way the terrain is built, so the silhouette matches the world.
+    float folded = 1.0 - abs(r * 2.0 - 1.0);
+    return pow(clamp(folded, 0.0, 1.0), 1.6) * freq;
+}
+
+// Returns (colour, coverage). It used to return colour alone and main ADDED it, which made the
+// horizon band far brighter than the haze just below it and drew a hard line exactly where the
+// transition was supposed to be. Blending toward the colour with the coverage as alpha keeps the
+// ridge darker than the sky behind it, the way air works.
+vec4 farRange(vec3 dir, float sun_up) {
+    float az = atan(dir.z, dir.x);
+    // Two layers at different distances; the nearer one taller and less hazy.
+    float near_h = 0.012 + ridgeHeight(az, 1.7, 0.10);
+    float far_h = 0.006 + ridgeHeight(az * 0.8 + 1.9, 4.2, 0.07);
+    float y_near = dir.y;
+    float a_near = smoothstep(near_h, near_h - 0.0025, y_near);
+    float a_far = smoothstep(far_h, far_h - 0.0025, y_near);
+    // Silhouettes in the haze: the base sits a little darker than the horizon, only the crest
+    // catches light. Near-white caps drew a bright band across the sky in the first version.
+    vec3 near_col = mix(u_horizon * 0.74, u_horizon * 0.98 + vec3(0.03, 0.03, 0.04) * sun_up,
+                        smoothstep(near_h * 0.55, near_h, y_near));
+    vec3 far_col = mix(u_horizon * 0.86, u_horizon * 0.96, smoothstep(far_h * 0.6, far_h, y_near));
+    // Their bases continue below the horizon: a camera above the ranges sees that, and cutting
+    // them off at dir.y = 0 is what left the straight line across the frame.
+    float below_fade = 1.0 - smoothstep(-0.02, -0.10, y_near);
+    float cover = clamp((a_near * 0.62 + a_far * 0.38) * below_fade, 0.0, 1.0);
+    vec3 c = mix(far_col, near_col, a_near);
+    return vec4(c, cover * 0.85);
+}
+
 void main() {
     // Unproject the far plane at this corner and take the direction from the eye.
     vec4 far_point = u_inv_vp * vec4(v_ndc, 1.0, 1.0);
@@ -133,6 +227,36 @@ void main() {
         float mie = pow(max(c, 0.0), 8.0);
         vec3 haze_col = u_horizon * 1.06 + u_sun_colour * mie * 0.35;
         col = mix(col, haze_col, haze * 0.30);
+    }
+
+    // Far ranges sit on the horizon behind everything: a few hundred metres out the patches end,
+    // and a horizon that stops is what makes a world read as a diorama (ADR 0069).
+    vec4 fr = farRange(dir, clamp(c * 0.5 + 0.5, 0.0, 1.0));
+
+    // Below the horizon: the air over an average ground, not sky. Without this the world sits in a
+    // hole the moment the camera is high enough to see past the last patch (ADR 0072). It starts
+    // from the gradient's own value at dir.y = 0 and darkens downward, so there is no step at the
+    // seam; clouds and ranges are skipped, because nothing below the horizon can be behind them.
+    if (dir.y < 0.0) {
+        float below = smoothstep(0.0, 0.60, -dir.y);
+        vec3 ground_haze = mix(col, col * 0.80, below);
+        ground_haze = mix(ground_haze, fr.rgb, fr.a);
+        ground_haze += u_sun_colour * pow(max(c, 0.0), 6.0) * 0.18;
+        f_colour = vec4(ground_haze, 1.0);
+        return;
+    }
+
+
+    col = mix(col, fr.rgb, fr.a);
+
+    // The high decks first, then the volumetric cumulus in front of them: compositing in that
+    // order is what lets a cumulus occlude the cirrus behind it.
+    if (u_clouds > 0.5) {
+        float sun_up = clamp(c * 0.5 + 0.5, 0.0, 1.0);
+        vec3 cir_col = mix(u_zenith * 1.25, u_sun_colour * 1.15, pow(sun_up, 6.0) * 0.55);
+        vec3 alt_col = mix(u_cloud_light * 0.95, u_sun_colour * 1.05, pow(sun_up, 4.0) * 0.45);
+        col = mix(col, cir_col, cirrus(dir, u_time_clouds));
+        col = mix(col, alt_col, altocumulus(dir, u_time_clouds));
     }
 
     // Clouds composite over the gradient and the disc: a cloud in front of the
