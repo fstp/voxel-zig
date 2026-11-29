@@ -572,6 +572,12 @@ pub fn main(init: std.process.Init) !void {
         props.hero_tree_distance = std.fmt.parseFloat(f32, std.mem.trim(u8, raw, " \t")) catch props.hero_tree_distance;
     }
     props.updateHeroTreeBands();
+    // Diagnostic: pin every tree to one level (0-3). With VOXEL_ANIM=0 the scene is static, so two
+    // captures at the same pose differ only by the level: that is what tools/lod_metric.py measures.
+    if (init.environ_map.get("VOXEL_HERO_TREE_PIN")) |raw| {
+        const v = std.fmt.parseInt(u8, std.mem.trim(u8, raw, " \t"), 10) catch 255;
+        if (v <= 3) props.hero_tree_pin = v;
+    }
     // Diagnostic: dissolve half-width in metres. 0 disables the cross-fade, which is how the
     // "some trees look half transparent" reports get attributed to the dissolve or to the cards.
     if (init.environ_map.get("VOXEL_HERO_TREE_FADE")) |raw| {

@@ -803,6 +803,9 @@ pub const PropRenderer = struct {
     hero_tree_level: [HERO_TREES]u8 = @splat(255),
     /// Trees past this distance are dropped on the CPU; fog has long since swallowed them.
     hero_tree_far: f32 = 260.0,
+    /// VOXEL_HERO_TREE_PIN: draw every tree at one fixed level, dissolve off. The pair of captures
+    /// this enables (same pose, two levels) is the input to tools/lod_metric.py.
+    hero_tree_pin: ?u8 = null,
     /// Cumulative count of level changes, printed in the fps line. A stationary camera must hold at
     /// a handful (one per tree at most); a climb while standing still is the flip-flop bug back.
     hero_level_switches: usize = 0,
@@ -1302,6 +1305,10 @@ pub const PropRenderer = struct {
     const HeroFade = struct { fine: usize, coarse: usize, fine_keep: f32 };
 
     fn heroFadeFor(self: *PropRenderer, index: usize, d: f32) HeroFade {
+        if (self.hero_tree_pin) |pin| {
+            const lvl = @min(@as(usize, pin), self.hero_tree_levels - 1);
+            return .{ .fine = lvl, .coarse = lvl, .fine_keep = 1.0 };
+        }
         var level: usize = if (index < self.hero_tree_level.len) self.hero_tree_level[index] else 255;
         if (level == 255) {
             level = 0;

@@ -100,6 +100,30 @@ Measured, `tree.sav`, 4K:
 - Strafing ~25 m: 1129 -> 1681 switches, then flat again; trees cross a band once, not repeatedly.
   fps 60.7-60.8, worst 16.99-30.49 ms (the 30 ms frames are patch swaps, not trees).
 
+## The LOD pop metric (tools/lod_metric.py)
+
+"Trees pop" is a judgement, and a frame strip cannot settle it. `VOXEL_HERO_TREE_PIN=0..3` draws every
+tree at one fixed level with the dissolve off, and `VOXEL_ANIM=0` freezes the scene, so two captures at
+the same pose differ **only** by the level. `tools/lod_metric.py` runs each pin, captures the window
+with ffmpeg, and reports mean/max channel delta and the fraction of pixels over 8 and 32 levels.
+
+It also diffs a pin against itself first: if that baseline is not ~0 the scene is not static and the
+tool refuses to report. At `tree.sav` the baseline is mean 0.01 / 0.000% over 8 levels, i.e. the frame
+is deterministic, so the pair numbers are trustworthy.
+
+Current numbers (whole view, 1920 px wide crop, every tree pinned):
+
+| pair | mean | > 8 levels | > 32 levels |
+|---|---|---|---|
+| L0 : L1 | 15.33 | 45.9 % | 13.7 % |
+| L1 : L2 | 15.36 | 47.8 % | 13.2 % |
+| L2 : L3 | 22.24 | 50.3 % | 22.1 % |
+
+The reading that matters: L2 -> L3 is clearly the worst swap, exactly where cards become solid clumps.
+The first two are near-identical, so if fidelity work happens it should start at L3. The metric is
+comparative (it pins every tree, not just the one crossing the band), so it answers "did this change
+make the swap better or worse", not "how many pixels does one tree pop".
+
 ## Remaining follow-ups
 
 1. No automated pop metric across the boundaries — the check is a frame strip read by eye. A pixel
