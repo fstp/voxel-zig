@@ -406,6 +406,19 @@ pub const WaterRenderer = struct {
     built_min_z: f32 = -1e30,
     built_size: f32 = 0,
     dirty: bool = true,
+    /// Origin and size of the grid the FRONT buffer was built for. The draw uses these, not the
+    /// caller's current patch, so the plane and the depths it carries can never disagree - the
+    /// failure mode that made the sea sit in the wrong place (or discard itself to nothing) for a
+    /// frame or, with a stale upload cursor, for every patch after the second.
+    front_min_x: f32 = -1e30,
+    front_min_z: f32 = -1e30,
+    front_size: f32 = 0,
+    /// The back slot holds a complete grid, waiting for the swap frame to promote it.
+    back_ready: bool = false,
+    /// One-shot diagnostics: depth range and non-finite count of the last grid.
+    last_depth_max: f32 = 0,
+    last_depth_bad: usize = 0,
+    mismatch_reported: bool = false,
 
     pub fn init() !WaterRenderer {
         // The aerial-perspective helpers live in one shared snippet, spliced in after #version.
@@ -458,13 +471,18 @@ pub const WaterRenderer = struct {
     pub fn buildPatch(self: *WaterRenderer, min_x: f32, min_z: f32, size: f32) void {
         if (self.built_size == size and self.built_min_x == min_x and self.built_min_z == min_z) return;
         const step = size / @as(f32, @floatFromInt(GRID));
+        self.last_depth_max = 0;
+        self.last_depth_bad = 0;
         for (0..VERTS) |j| {
             for (0..VERTS) |i| {
                 const fx: f32 = @floatFromInt(i);
                 const fz: f32 = @floatFromInt(j);
                 const x = min_x + fx * step;
                 const z = min_z + fz * step;
-                const depth = @max(dcw.SEA_LEVEL - dcw.heightAt(x, z), 0.0);
+                const raw = dcw.SEA_LEVEL - dcw.heightAt(x, z);
+                if (!std.math.isFinite(raw) or raw < -1e6) self.last_depth_bad += 1;
+                const depth = @max(raw, 0.0);
+                if (depth > self.last_depth_max) self.last_depth_max = depth;
                 self.verts[j * VERTS + i] = .{
                     fx / @as(f32, @floatFromInt(GRID)),
                     fz / @as(f32, @floatFromInt(GRID)),
@@ -476,6 +494,14 @@ pub const WaterRenderer = struct {
         self.built_min_z = min_z;
         self.built_size = size;
         self.dirty = true;
+        // The whole grid was replaced on the CPU: the upload starts from vertex 0 in the back slot.
+        // Leaving this to the first allocation of each slot meant the second rebuild into a slot
+        // found the cursor already at the end, uploaded nothing and cleared `dirty` - the sea then
+        // kept the depths of a patch two moves back while being drawn at the new origin.
+        self.upload_cursor = 0;
+        std.debug.print("water: grid ({d:.0},{d:.0}) {d:.0} m, depth 0..{d:.1} m, {d} bad\n", .{
+            min_x, min_z, size, self.last_depth_max, self.last_depth_bad,
+        });
     }
 
     /// Upload whatever `buildPatch` produced. Idempotent: the swap frame calls it, and a frame in
@@ -484,6 +510,13 @@ pub const WaterRenderer = struct {
         if (!self.dirty) return;
         const back = 1 - self.front;
         const total = self.verts.len;
+        if (self.upload_cursor >= total) {
+            // Would have been a silent no-op that clears `dirty`: the sea keeps an old patch's
+            // depths while the terrain moves. `buildPatch` resets the cursor, so this is a bug.
+            std.debug.print("water: upload SKIPPED, cursor already at {d}/{d}\n", .{ self.upload_cursor, total });
+            self.dirty = false;
+            return;
+        }
         if (self.vao[back] == 0) {
             gl.GenVertexArrays(1, @ptrCast(&self.vao[back]));
             gl.GenBuffers(1, @ptrCast(&self.vbo[back]));
@@ -513,15 +546,36 @@ pub const WaterRenderer = struct {
                 self.verts.ptr + self.upload_cursor,
             );
             self.upload_cursor = end;
-            if (self.upload_cursor >= total) self.front = back; // complete: draw from it next frame
+            // Complete, but do NOT draw from it yet: the terrain patch this grid belongs to is not
+            // on screen until the swap frame promotes it (see commitPending).
+            if (self.upload_cursor >= total) self.back_ready = true;
         }
         if (self.upload_cursor >= total) self.dirty = false;
+    }
+
+    /// True when a complete grid is waiting for the swap frame.
+    pub fn ready(self: *const WaterRenderer) bool {
+        return self.back_ready;
+    }
+
+    /// Promotes the uploaded grid to the front slot. Called from the terrain swap, so the sea plane,
+    /// its depths and the terrain under it change in the same frame.
+    pub fn commitPending(self: *WaterRenderer) void {
+        if (!self.back_ready) return;
+        self.front = 1 - self.front;
+        self.front_min_x = self.built_min_x;
+        self.front_min_z = self.built_min_z;
+        self.front_size = self.built_size;
+        self.back_ready = false;
+        self.mismatch_reported = false;
+        std.debug.print("water: grid ({d:.0},{d:.0}) committed to the front slot\n", .{ self.front_min_x, self.front_min_z });
     }
 
     /// Build and upload in one call, for the startup path.
     pub fn ensurePatch(self: *WaterRenderer, min_x: f32, min_z: f32, size: f32) void {
         self.buildPatch(min_x, min_z, size);
         self.uploadPatch();
+        self.commitPending();
     }
 
     pub fn draw(
@@ -561,9 +615,19 @@ pub const WaterRenderer = struct {
         self.shader.use();
         self.shader.setMat4("u_view_proj", view_projection.m);
         self.shader.setMat4("u_view_rot", view.m);
-        self.shader.setFloat("u_min_x", min_x);
-        self.shader.setFloat("u_min_z", min_z);
-        self.shader.setFloat("u_size", size);
+        self.shader.setFloat("u_min_x", self.front_min_x);
+        self.shader.setFloat("u_min_z", self.front_min_z);
+        self.shader.setFloat("u_size", self.front_size);
+        // The plane is drawn at the origin its front grid was BUILT for, never at whatever patch the
+        // caller is on. A mismatch here is the "sea slides, then vanishes while streaming" symptom:
+        // new depths under an old origin (or the reverse) discards the surface where the other patch
+        // is land. Report it once instead of letting it look like a shader bug.
+        if (!self.mismatch_reported and (min_x != self.front_min_x or min_z != self.front_min_z or size != self.front_size)) {
+            self.mismatch_reported = true;
+            std.debug.print("water: DRAW MISMATCH - asked for ({d:.0},{d:.0}) {d:.0} m, front grid built for ({d:.0},{d:.0}) {d:.0} m\n", .{
+                min_x, min_z, size, self.front_min_x, self.front_min_z, self.front_size,
+            });
+        }
         self.shader.setFloat("u_sea", dcw.SEA_LEVEL);
         self.shader.setVec3("u_eye", .{ eye.x, eye.y, eye.z });
         self.shader.setVec3("u_sun_dir", .{ sun_dir.x, sun_dir.y, sun_dir.z });

@@ -1343,7 +1343,7 @@ pub fn main(init: std.process.Init) !void {
                 std.debug.print("ao: 64x64 in {d:.2} ms (off the swap frame)\n", .{@as(f64, @floatFromInt(nowNsIo(io) - at)) / 1e6});
             }
 
-            if (pending_cursor >= PATCH * PATCH and stream.pendingCount() == 0 and stream.job == null and props_ready and ao_pending_done) {
+            if (pending_cursor >= PATCH * PATCH and stream.pendingCount() == 0 and stream.job == null and props_ready and ao_pending_done and water.ready()) {
                 const swap_t = nowNsIo(io);
                 // Complete: swap the buffers and upload both at once. Uploading is the only part that
                 // must not be interrupted, and it is ~2 MB of vertex data.
@@ -1373,6 +1373,9 @@ pub fn main(init: std.process.Init) !void {
                 std.mem.swap(std.ArrayList(u32), &all_idx, &next_idx);
                 patch_origin = pending_x;
                 patch_origin_z = pending_z;
+                // The sea grid flips in the same statement block as the terrain origin, so the water
+                // plane, its depths and the ground under it change on one frame (15.35).
+                water.commitPending();
                 q_ao.begin();
                 if (ao_enabled and ao_work != null) {
                     renderer.uploadAo(
