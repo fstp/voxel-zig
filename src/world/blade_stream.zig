@@ -38,6 +38,9 @@ pub const Part = struct {
     /// Set the first time the cell is generated, even when it yields no blades: an empty cell is
     /// finished, not pending, or a patch over open water would never complete.
     built: bool = false,
+    /// Blades exist but no slot could hold them: the cell is drawn as a hole until a free range big
+    /// enough appears. The blades are kept, so recovery is an allocSlot + upload, not a rebuild.
+    skipped: bool = false,
     wanted: bool = false,
     live: bool = false,
 
@@ -84,6 +87,8 @@ pub const Stream = struct {
     /// Cells dropped because the instance buffer had no room for them. The field is degraded (a
     /// bald cell) rather than the process dying, so this is the number to watch when the cap is hit.
     skipped_cells: usize = 0,
+    /// Cumulative cells recovered from the skipped state (ADR 0063).
+    recovered_cells: usize = 0,
     /// In-flight generation; awaited before the job object is reused.
     job: ?std.Io.Future(void) = null,
     job_ptr: ?*Job = null,
@@ -257,7 +262,7 @@ pub const Stream = struct {
     /// The first cell that still needs building, skipping the one an in-flight job owns.
     pub fn nextMissing(self: *Stream) ?*Part {
         for (self.parts.items) |*p| {
-            if (!p.wanted or p.live or p.built) continue;
+            if (!p.wanted or p.live or p.built or p.skipped) continue;
             if (self.job_ptr) |j| {
                 if (j.cx == p.cx and j.cz == p.cz) continue;
             }
@@ -296,6 +301,12 @@ pub const Stream = struct {
     /// `deinit`): the partition list is owned by it. The job's own buffer is a different story — it
     /// was allocated by the worker with page_allocator and is released with that.
     pub fn takeJob(self: *Stream, alloc: std.mem.Allocator, io: std.Io, uploads: *std.ArrayList(Upload), now: i64) !bool {
+        // A cell skipped for lack of room gets another look every frame; their blades were kept, so
+        // this only costs a range lookup per skipped cell. Uploads appended here are drained by the
+        // caller even when no job landed.
+        // Two per frame: recovering a backlog must not turn into a multi-megabyte upload spike.
+        if (self.skipped_cells > 0) _ = self.retrySkipped(alloc, uploads, 2) catch {};
+
         const job = self.job_ptr orelse return false;
         if (self.job) |*f| f.await(io);
         self.last_job_ms_ns = now - self.job_started_ns;
@@ -316,8 +327,9 @@ pub const Stream = struct {
                 // not. `built` stops it being retried every frame.
                 self.compact(alloc, uploads) catch {};
                 break :blk self.allocSlot(p.blades.items.len) orelse {
-                    p.blades.clearRetainingCapacity();
-                    p.built = true;
+                    // Keep the blades: the cell becomes a hole that refills as soon as a range of
+                    // this size frees up (retrySkipped), with no rebuild.
+                    p.skipped = true;
                     self.skipped_cells += 1;
                     self.warnFull();
                     break;
@@ -343,10 +355,50 @@ pub const Stream = struct {
         );
     }
 
+    /// Try to place cells that were skipped for lack of room. Their blades were kept, so this is a
+    /// range lookup plus an upload per cell. Runs from takeJob every frame; a no-op when nothing is
+    /// skipped, which is the normal case.
+    pub fn retrySkipped(self: *Stream, alloc: std.mem.Allocator, uploads: *std.ArrayList(Upload), max: usize) !usize {
+        var recovered: usize = 0;
+        for (self.parts.items) |*p| {
+            if (recovered >= max) break;
+            if (!p.skipped or !p.wanted) continue;
+            const r = self.allocSlot(p.blades.items.len) orelse continue;
+            p.slot = r;
+            p.has_slot = true;
+            p.built = true;
+            p.skipped = false;
+            self.skipped_cells -= 1;
+            self.recovered_cells += 1;
+            self.built_total += 1;
+            try uploads.append(alloc, .{ .offset = r.start, .blades = p.blades.items });
+            recovered += 1;
+        }
+        if (recovered > 0) {
+            std.debug.print("blades: recovered {d} skipped cells, {d} still skipped\n", .{ recovered, self.skipped_cells });
+        }
+        return recovered;
+    }
+
+    /// Diagnostics for the skip path: how many holes exist and how big the biggest is.
+    pub fn holeCount(self: *const Stream) usize {
+        return self.free.items.len;
+    }
+
+    pub fn largestHole(self: *const Stream) usize {
+        var best: usize = 0;
+        for (self.free.items) |h| best = @max(best, h.len);
+        return best;
+    }
+
+    pub fn recoveredCells(self: *const Stream) usize {
+        return self.recovered_cells;
+    }
+
     pub fn pendingCount(self: *Stream) usize {
         var n: usize = 0;
         for (self.parts.items) |p| {
-            if (p.wanted and !p.built) n += 1;
+            if (p.wanted and !p.built and !p.skipped) n += 1;
         }
         return n;
     }
@@ -362,14 +414,18 @@ pub const Stream = struct {
         var built: usize = 0;
         for (self.parts.items) |*p| {
             if (built >= budget) break;
-            if (!p.wanted or p.live or p.built) continue;
+            if (!p.wanted or p.live or p.built or p.skipped) continue;
+            // A retried build replaces the cell's blades; buildBladesCell appends, and callers that
+            // build whole patches in one list rely on that.
+            p.blades.clearRetainingCapacity();
             try scatter.buildBladesCell(alloc, edits, p.cx, p.cz, &p.blades, self.activeBlockers());
             const need = self.allocSlot(p.blades.items.len) orelse blk: {
                 // Fragmented: compact the live ranges once, then try again.
                 self.compact(alloc, uploads) catch {};
                 break :blk self.allocSlot(p.blades.items.len) orelse {
-                    p.blades.clearRetainingCapacity();
-                    p.built = true;
+                    // Keep the blades: the cell becomes a hole that refills as soon as a range of
+                    // this size frees up (retrySkipped), with no rebuild.
+                    p.skipped = true;
                     self.skipped_cells += 1;
                     self.warnFull();
                     break;
@@ -389,6 +445,21 @@ pub const Stream = struct {
     /// Re-pack the live ranges from zero. Every live cell is re-uploaded; only used when the
     /// buffer has no hole large enough for an entering cell.
     pub fn compact(self: *Stream, alloc: std.mem.Allocator, uploads: *std.ArrayList(Upload)) !void {
+        // Compaction is only valid in the steady state, where every slotted part is live. During the
+        // initial build (and during a patch swap before commit) parts hold slots but are not live
+        // yet; resetting `used` there would hand the same range to two cells and orphan the rest.
+        // Callers treat a no-op compact as "no room": the cell is skipped and retried later.
+        for (self.parts.items) |p| {
+            if (p.has_slot and !p.live) return;
+        }
+        // Atomic: if the live set cannot fit, nothing changes. A half-applied compaction used to
+        // reset `used` and drop the free list, after which the allocator handed out overlapping
+        // ranges for the rest of the session.
+        var total: usize = 0;
+        for (self.parts.items) |p| {
+            if (p.live and p.blades.items.len != 0) total += p.blades.items.len;
+        }
+        if (total > self.capacity) return error.BufferFull;
         self.free.clearRetainingCapacity();
         self.used = 0;
         for (self.parts.items) |*p| {
@@ -638,4 +709,39 @@ test "a cell built by a worker job can be dropped by the next patch" {
     try std.testing.expectEqual(@as(usize, 2), dropped);
     try std.testing.expectEqual(@as(usize, 4), s.liveCount());
     std.debug.print("stream: job-built cell dropped cleanly\n", .{});
+}
+
+test "a cell skipped for lack of room is recovered when a slot frees" {
+    const alloc = std.testing.allocator;
+    var uploads: std.ArrayList(Upload) = .empty;
+    defer uploads.deinit(alloc);
+
+    // Deterministic sizes, no scatter: a 1000-slot buffer, a live cell holding 900 of it, and a
+    // skipped cell that wants 800.
+    var s = try Stream.init(alloc, 1000);
+    defer s.deinit(alloc);
+
+    try s.parts.append(alloc, .{ .cx = 0, .cz = 0, .wanted = true, .built = true, .live = true });
+    try s.parts.items[0].blades.resize(alloc, 900);
+    s.parts.items[0].slot = .{ .start = 0, .len = 900 };
+    s.parts.items[0].has_slot = true;
+    s.used = 900;
+
+    try s.parts.append(alloc, .{ .cx = 1, .cz = 0, .wanted = true, .skipped = true });
+    try s.parts.items[1].blades.resize(alloc, 800);
+    s.skipped_cells = 1;
+
+    // No range is big enough yet, so the retry leaves it alone.
+    try std.testing.expectEqual(@as(usize, 0), try s.retrySkipped(alloc, &uploads, 8));
+    try std.testing.expectEqual(@as(usize, 1), s.skipped_cells);
+
+    // Drop the occupant: its 900 slots come back, and the skipped cell lands in them.
+    s.parts.items[0].wanted = false;
+    _ = s.commit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), try s.retrySkipped(alloc, &uploads, 8));
+    try std.testing.expectEqual(@as(usize, 0), s.skipped_cells);
+    try std.testing.expectEqual(@as(usize, 1), s.recoveredCells());
+    try std.testing.expect(s.parts.items[0].has_slot);
+    try std.testing.expectEqual(@as(usize, 1), uploads.items.len);
+    std.debug.print("stream: skipped cell recovered into a freed range\n", .{});
 }

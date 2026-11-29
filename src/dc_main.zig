@@ -932,7 +932,9 @@ pub fn main(init: std.process.Init) !void {
                     blade_job.cx, blade_job.cz, nowNsIo(io) - job_t0,
                 });
             }
-            if (taken) {
+            // Not gated on `taken`: a recovered (previously skipped) cell appends uploads without a
+            // job having landed.
+            if (uploads.items.len > 0) {
                 for (uploads.items) |u| grass.uploadRange(u.offset, u.blades);
                 uploads.clearRetainingCapacity();
             }
@@ -1251,8 +1253,9 @@ pub fn main(init: std.process.Init) !void {
                 q_sky.read(), q_terrain.read(), q_grass.read(), q_props.read(), q_water.read(), q_hud.read(),
                 q_shadow[0].read(), q_shadow[1].read(),
             });
-            std.debug.print("stream: parts {d}  dirty {d}  upd {d:.2} ms  blades {d}  slots {d}/{d}  skipped {d}\n", .{
+            std.debug.print("stream: parts {d}  dirty {d}  upd {d:.2} ms  blades {d}  slots {d}/{d}  skipped {d}  holes {d}  maxhole {d}\n", .{
                 stream.liveCount(), stream_dirty, stream_update_ms, stream.liveBlades(), stream.used, blade_capacity, stream.skipped_cells,
+                stream.holeCount(), stream.largestHole(),
             });
             std.debug.print("fps {d:.1}  worst frame {d:.2} ms  verts {d}  quads {d}  pos {d:.1} {d:.1} {d:.1}  yaw {d:.3} pitch {d:.3}  {s} {s} speed {d:.0}  lodsw {d}\n", .{
                 fps_now,
