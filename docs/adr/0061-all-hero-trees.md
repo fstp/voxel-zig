@@ -77,6 +77,29 @@ frames at 2 fps. Trees crossing the 22 m and 12 m bands change detail between fr
 visible pop, and no crown shows ghosting or see-through patches after the dissolve fix. The walk
 passes through trunks (props have no collision), which is a separate, pre-existing behaviour.
 
+## Stability pass: hysteresis, wider bands, culling
+
+Three changes after a strafe showed trees changing level too eagerly:
+
+**Bands moved out.** L0 < 20 m, L1 < 34 m, L2 < 52 m, L3 beyond (was 12/22/34). Mid-distance trees
+now keep the carded levels much further out.
+
+**Hysteresis (1.5 m).** Each tree carries its current level (`hero_tree_level`, indexed by scatter
+index). A level only changes once the tree is `HERO_TREE_HYST` past the band edge, so a tree grazing a
+boundary cannot flip back and forth. The dissolve window now *ends at the switch point* (span
+`fade + hysteresis`), so the moment the fine level has dithered to nothing the level changes — no
+state where a stopped camera leaves a tree permanently half-speckled.
+
+**CPU culling.** `Frustum.fromMatrix` builds the six planes from the view-projection; every tree is
+rejected on the CPU if its bounding sphere is outside, and anything past `hero_tree_far` (260 m, long
+after fog has swallowed it) is dropped. The shadow pass uses the light's frustum, not the camera's.
+
+Measured, `tree.sav`, 4K:
+- Standing still: **60.7 fps, worst 16.82-16.93 ms**, and the level-change counter (`lodsw` in the fps
+  line) sits frozen at 1129 — one assignment per tree, then zero changes.
+- Strafing ~25 m: 1129 -> 1681 switches, then flat again; trees cross a band once, not repeatedly.
+  fps 60.7-60.8, worst 16.99-30.49 ms (the 30 ms frames are patch swaps, not trees).
+
 ## Remaining follow-ups
 
 1. No automated pop metric across the boundaries — the check is a frame strip read by eye. A pixel

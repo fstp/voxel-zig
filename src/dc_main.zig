@@ -1242,7 +1242,7 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("stream: parts {d}  dirty {d}  upd {d:.2} ms  blades {d}  slots {d}/{d}\n", .{
                 stream.liveCount(), stream_dirty, stream_update_ms, stream.liveBlades(), stream.used, blade_capacity,
             });
-            std.debug.print("fps {d:.1}  worst frame {d:.2} ms  verts {d}  quads {d}  pos {d:.1} {d:.1} {d:.1}  yaw {d:.3} pitch {d:.3}  {s} {s} speed {d:.0}\n", .{
+            std.debug.print("fps {d:.1}  worst frame {d:.2} ms  verts {d}  quads {d}  pos {d:.1} {d:.1} {d:.1}  yaw {d:.3} pitch {d:.3}  {s} {s} speed {d:.0}  lodsw {d}\n", .{
                 fps_now,
                 @as(f64, @floatFromInt(worst_ns)) / 1e6,
                 all_verts.items.len,
@@ -1255,6 +1255,7 @@ pub fn main(init: std.process.Init) !void {
                 if (player.flying) "FLY" else if (player.swimming) "SWIM" else "WALK",
                 if (player.flying) "AIR" else if (player.swimming) "WATER" else if (player.on_ground) "GROUND" else "AIR",
                 player.fly_speed,
+                props.hero_level_switches,
             });
             frames = 0;
             worst_ns = 0;

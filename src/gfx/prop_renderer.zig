@@ -646,6 +646,50 @@ pub const HERO_TREE_LEVELS: usize = 4;
 /// Dither quantisation steps for the cross-fade. More steps is a smoother dissolve; each step that
 /// has a tree in it costs one draw call per mesh, and only ~20 trees are ever in the tier.
 pub const DITHER_STEPS: usize = 8;
+/// Metres of hysteresis on a band edge. A tree must move this far past its band before the level
+/// changes, so strafing past a boundary cannot flip it back and forth.
+pub const HERO_TREE_HYST: f32 = 1.5;
+
+/// View-frustum planes extracted from the view-projection matrix (Gribb-Hartmann), used to drop
+/// off-screen tree instances on the CPU. The GPU would clip them anyway, but it still runs the
+/// vertex shader for every instance, and with the hero chain covering the whole world that was the
+/// difference between paying for 1129 trees and paying for the ~300 actually on screen.
+pub const Frustum = struct {
+    planes: [6][4]f32 = undefined,
+
+    pub fn fromMatrix(m: *const [16]f32) Frustum {
+        // Column-major storage: row r has components m[r], m[4+r], m[8+r], m[12+r].
+        const row = struct {
+            fn get(mm: *const [16]f32, r: usize) [4]f32 {
+                return .{ mm[r], mm[4 + r], mm[8 + r], mm[12 + r] };
+            }
+        };
+        const r0 = row.get(m, 0);
+        const r1 = row.get(m, 1);
+        const r2 = row.get(m, 2);
+        const r3 = row.get(m, 3);
+        var f = Frustum{};
+        for (0..4) |c| {
+            f.planes[0][c] = r3[c] + r0[c]; // left
+            f.planes[1][c] = r3[c] - r0[c]; // right
+            f.planes[2][c] = r3[c] + r1[c]; // bottom
+            f.planes[3][c] = r3[c] - r1[c]; // top
+            f.planes[4][c] = r3[c] + r2[c]; // near
+            f.planes[5][c] = r3[c] - r2[c]; // far
+        }
+        return f;
+    }
+
+    /// Sphere test with a radius, so a tree whose centre is just off screen but whose crown crosses
+    /// the edge is kept.
+    pub fn contains(self: *const Frustum, p: Vec3, radius: f32) bool {
+        for (self.planes) |pl| {
+            const d = pl[0] * p.x + pl[1] * p.y + pl[2] * p.z + pl[3];
+            if (d < -radius) return false;
+        }
+        return true;
+    }
+};
 
 pub const HeroTreeLevel = struct {
     bark: Mesh = .{},
@@ -745,7 +789,7 @@ pub const PropRenderer = struct {
     /// Metres at which each level ends. Set from the level count when the last level loads.
     hero_tree_bands: [HERO_TREE_LEVELS]f32 = .{ HERO_TREE_DISTANCE, HERO_TREE_DISTANCE, HERO_TREE_DISTANCE, HERO_TREE_DISTANCE },
     /// Half-width of the dissolve window either side of a band boundary.
-    hero_tree_fade: f32 = 2.0,
+    hero_tree_fade: f32 = 1.0,
     hero_tree_leaf_tex: u32 = 0,
     hero_tree_leaf_size: [2]u32 = .{ 0, 0 },
     hero_tree_instances: [HERO_TREE_LEVELS]u32 = .{ 0, 0, 0, 0 },
@@ -754,6 +798,14 @@ pub const PropRenderer = struct {
     hero_tree_idx: [HERO_TREES]usize = undefined,
     hero_tree_props: [HERO_TREES]Prop = undefined,
     hero_tree_dist: [HERO_TREES]f32 = undefined,
+    /// Current chain level per scatter index, with hysteresis so a tree sitting on a band edge does
+    /// not flip between levels every frame while the camera moves.
+    hero_tree_level: [HERO_TREES]u8 = @splat(255),
+    /// Trees past this distance are dropped on the CPU; fog has long since swallowed them.
+    hero_tree_far: f32 = 260.0,
+    /// Cumulative count of level changes, printed in the fps line. A stationary camera must hold at
+    /// a handful (one per tree at most); a climb while standing still is the flip-flop bug back.
+    hero_level_switches: usize = 0,
     /// Per-frame (level, dither step) buckets. A field, not a local: 4 levels x 8 steps x 512 props
     /// is ~400 KB, which has no business on a stack frame.
     hero_buckets: HeroBuckets = .{},
@@ -1159,9 +1211,11 @@ pub const PropRenderer = struct {
                 self.hero_tree_bands[2] = self.hero_tree_distance;
             },
             else => {
-                self.hero_tree_bands[0] = @min(12.0, self.hero_tree_distance);
-                self.hero_tree_bands[1] = @min(22.0, self.hero_tree_distance);
-                self.hero_tree_bands[2] = @min(34.0, self.hero_tree_distance);
+                // Deliberately generous: the best fidelity is kept as far out as the frame allows and
+                // the frustum/far culling pays for it (ADR 0061).
+                self.hero_tree_bands[0] = @min(20.0, self.hero_tree_distance);
+                self.hero_tree_bands[1] = @min(34.0, self.hero_tree_distance);
+                self.hero_tree_bands[2] = @min(52.0, self.hero_tree_distance);
                 self.hero_tree_bands[3] = self.hero_tree_distance;
             },
         }
@@ -1238,26 +1292,45 @@ pub const PropRenderer = struct {
         }
     }
 
-    /// Where a tree at `d` metres sits in the chain, and how far through a dissolve it is. `u` 0
-    /// means "all finer level", 1 means "all coarser level". The window straddles the boundary, so a
-    /// tree at exactly `bands[i]` draws both levels at 50 % coverage.
-    const HeroFade = struct { fine: usize, coarse: usize, u: f32 };
+    /// Where a tree at `d` metres sits in the chain, and how much of the finer level is still kept.
+    ///
+    /// The level changes only after HERO_TREE_HYST past a band edge (so a tree grazing a boundary
+    /// cannot flip), and the dissolve window *ends at the switch point*: the fine level dithers from
+    /// full to nothing across `fade + hysteresis`, and the moment it reaches nothing the level
+    /// changes. That keeps the two continuous, so a camera that stops mid-window cannot leave a tree
+    /// permanently half-speckled.
+    const HeroFade = struct { fine: usize, coarse: usize, fine_keep: f32 };
 
-    fn heroFadeFor(self: *const PropRenderer, d: f32) HeroFade {
-        var level: usize = 0;
-        while (level + 1 < self.hero_tree_levels and d >= self.hero_tree_bands[level]) : (level += 1) {}
-        const w = self.hero_tree_fade;
-        if (level + 1 < self.hero_tree_levels and d > self.hero_tree_bands[level] - w) {
+    fn heroFadeFor(self: *PropRenderer, index: usize, d: f32) HeroFade {
+        var level: usize = if (index < self.hero_tree_level.len) self.hero_tree_level[index] else 255;
+        if (level == 255) {
+            level = 0;
+            while (level + 1 < self.hero_tree_levels and d >= self.hero_tree_bands[level]) : (level += 1) {}
+        } else {
+            while (level + 1 < self.hero_tree_levels and d > self.hero_tree_bands[level] + HERO_TREE_HYST) : (level += 1) {}
+            while (level > 0 and d < self.hero_tree_bands[level - 1] - HERO_TREE_HYST) : (level -= 1) {}
+        }
+        if (index < self.hero_tree_level.len) {
+            if (self.hero_tree_level[index] != @as(u8, @intCast(level))) self.hero_level_switches += 1;
+            self.hero_tree_level[index] = @intCast(level);
+        }
+
+        const span = self.hero_tree_fade + HERO_TREE_HYST;
+        if (level + 1 < self.hero_tree_levels) {
             const b = self.hero_tree_bands[level];
-            const u = 0.5 * (d - (b - w)) / w;
-            return .{ .fine = level, .coarse = level + 1, .u = std.math.clamp(u, 0.0, 0.5) };
+            if (d > b - self.hero_tree_fade) {
+                const t = std.math.clamp((d - (b - self.hero_tree_fade)) / span, 0.0, 1.0);
+                return .{ .fine = level, .coarse = level + 1, .fine_keep = 1.0 - t };
+            }
         }
-        if (level > 0 and d < self.hero_tree_bands[level - 1] + w) {
+        if (level > 0) {
             const b = self.hero_tree_bands[level - 1];
-            const u = 0.5 + 0.5 * (d - b) / w;
-            return .{ .fine = level - 1, .coarse = level, .u = std.math.clamp(u, 0.5, 1.0) };
+            if (d < b + self.hero_tree_fade) {
+                const t = std.math.clamp((b + self.hero_tree_fade - d) / span, 0.0, 1.0);
+                return .{ .fine = level - 1, .coarse = level, .fine_keep = t };
+            }
         }
-        return .{ .fine = level, .coarse = level, .u = 0.0 };
+        return .{ .fine = level, .coarse = level, .fine_keep = 1.0 };
     }
 
     /// Selected hero trees bucketed by (level, dither step). A tree inside a dissolve window
@@ -1277,20 +1350,29 @@ pub const PropRenderer = struct {
         }
     };
 
-    fn fillHeroBuckets(self: *PropRenderer) void {
+    fn fillHeroBuckets(self: *PropRenderer, eye: Vec3, frustum: *const Frustum) void {
         self.hero_buckets.counts = std.mem.zeroes(@TypeOf(self.hero_buckets.counts));
         for (0..self.hero_tree_count) |k| {
             const p = self.hero_tree_props[k];
-            const f = self.heroFadeFor(self.hero_tree_dist[k]);
-            if (f.u <= 0.0) {
+            const dx = p.pos[0] - eye.x;
+            const dz = p.pos[2] - eye.z;
+            const d = @sqrt(dx * dx + dz * dz);
+            // Fog has swallowed anything past hero_tree_far, and anything outside the view frustum
+            // costs vertex work for pixels nobody sees. Both are cheap CPU rejects.
+            if (d > self.hero_tree_far) continue;
+            const centre = Vec3.init(p.pos[0], p.pos[1] + 3.2 * p.scale, p.pos[2]);
+            if (!frustum.contains(centre, 4.5 * p.scale)) continue;
+            self.hero_tree_dist[k] = d;
+            const f = self.heroFadeFor(self.hero_tree_idx[k], d);
+            if (f.fine_keep >= 1.0 or f.fine == f.coarse) {
                 self.hero_buckets.add(f.fine, 1.0, p);
             } else {
-                // The coarse level is always drawn whole and the fine level dithers out on top of
+                // The coarser level is always drawn whole and the finer one dithers out on top of
                 // it. Complementary coverage looked like a translucent tree: the two levels are
                 // different meshes, so the pixels one level discards are not the pixels the other
                 // one covers, and the sky came through the gaps.
                 self.hero_buckets.add(f.coarse, 1.0, p);
-                self.hero_buckets.add(f.fine, 1.0 - f.u, p);
+                if (f.fine_keep > 0.0) self.hero_buckets.add(f.fine, f.fine_keep, p);
             }
         }
     }
@@ -1298,9 +1380,10 @@ pub const PropRenderer = struct {
     /// Draws the hero tier with the prop shader `begin()` already bound. Bark goes through the
     /// palette; leaves sample the atlas with the alpha test on. Each (level, dither step) bucket is
     /// one instanced draw, and the dither makes the boundary a dissolve rather than a switch.
-    fn drawHeroTrees(self: *PropRenderer) void {
+    fn drawHeroTrees(self: *PropRenderer, view_projection: Mat4, eye: Vec3) void {
         if (!self.hero_tree_ready or self.hero_tree_count == 0) return;
-        self.fillHeroBuckets();
+        const frustum = Frustum.fromMatrix(&view_projection.m);
+        self.fillHeroBuckets(eye, &frustum);
         const buckets = &self.hero_buckets;
         const leaf_ready = self.hero_tree_leaf_tex != 0;
         if (leaf_ready) {
@@ -1340,7 +1423,10 @@ pub const PropRenderer = struct {
     /// tree does not cast a solid one.
     fn drawHeroTreesDepth(self: *PropRenderer, view_projection: Mat4, time: f32, eye: Vec3) void {
         if (!self.hero_tree_ready or self.hero_tree_count == 0) return;
-        self.fillHeroBuckets();
+        // The frustum here is the light's, not the camera's: a tree behind the camera still casts
+        // into the shadow map, a tree outside the light frustum does not.
+        const frustum = Frustum.fromMatrix(&view_projection.m);
+        self.fillHeroBuckets(eye, &frustum);
         const buckets = &self.hero_buckets;
         self.depth_shader.use();
         self.depth_shader.setMat4("u_view_proj", view_projection.m);
@@ -1637,7 +1723,7 @@ pub const PropRenderer = struct {
         self.begin(view_projection, eye, sun_dir, sun_colour, ambient_sky, ambient_ground, fog_colour, fog_sun, fog_density, fog_height, fog_base, time, shadow);
         // Every tree is hero geometry (ADR 0061). There is no procedural
         // tier left: the chain's bands pick the level and dissolve across their boundaries.
-        self.drawHeroTrees();
+        self.drawHeroTrees(view_projection, eye);
     }
 
 
