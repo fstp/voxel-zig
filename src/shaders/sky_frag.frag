@@ -92,8 +92,12 @@ float cloudDensity(vec3 p) {
     float vertical = smoothstep(base, base + 70.0, p.y)
                    * (1.0 - smoothstep(u_cloud_top - 70.0, u_cloud_top, p.y));
     float d = clamp((n - cover) / max(1.0 - cover, 0.05), 0.0, 1.0);
-    // A linear ramp reads as fog; the curve gives the puffs a defined edge.
-    return pow(d, 1.35) * 1.7 * vertical;
+    // A linear ramp reads as fog; the curve gives the puffs a defined edge. 1.35 was soft enough
+    // that the cumulus read as smudges against the much sharper physical sky, so the curve is
+    // steeper and a fine octave adds the ragged rim.
+    d = pow(d, 1.75);
+    d += (vnoise(q * 14.0) - 0.5) * 0.06 * smoothstep(0.15, 0.55, d);
+    return clamp(d, 0.0, 1.0) * 1.8 * vertical;
 }
 
 // Single scattering through one slab: 20 march steps, two light taps each.

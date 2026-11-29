@@ -91,3 +91,28 @@ aerial perspective, `VOXEL_AP_DEBUG=1` prints the LUT-vs-CPU check.
 Remaining polish, none of it structural: the multiple-scattering term is still an isotropic
 fraction rather than the paper's LUT, the cumulus read soft against the sharper sky, and the snow
 line meets the water in a hard edge on the islands.
+
+## Multiple scattering: the paper's LUT (ADR 0073, fourth pass)
+
+The isotropic fraction is gone. `multiscatter_frag` builds the paper's 2D LUT (32x32, sun zenith
+cosine on x, altitude on y): sixteen Fibonacci directions per texel, each integrating the
+second-order scattered light and the unitless transfer, amplified by the geometric series
+1/(1 - f_ms) and scaled by `multi_scatter`. It is built once, beside the transmittance table, since
+it depends on the medium and the sun zenith rather than on the camera. The sky and aerial integrals
+now accumulate `sigma_s * Psi_ms * E` per march step instead of adding a flat term afterwards,
+which is Equation 11 of the paper.
+
+Measured against the previous build at the same pose, the sky's mean brightness drops from 166 to
+150 and the water stays within 3: multiple scattering redistributes light rather than adding it,
+which is what the shadow side of a twilight sky needs.
+
+## Cumulus
+
+The density curve was `pow(d, 1.35)` and read as smudges against the much sharper physical sky. It is
+`pow(d, 1.75)` with a fine octave on the rim (`vnoise(q * 14.0)` at 6 % inside the body).
+
+## Still open
+
+The snow line meets the water in a hard edge on the islands: the white surface runs to the
+shoreline with no transition. That is the snow property band, not the atmosphere, and it wants its
+own pass.

@@ -44,7 +44,7 @@ pub const Params = struct {
     sun_intensity: f32 = 22.0,
     /// Fraction of the single-scattered sky folded back in as multiple scattering. It lifts the
     /// shadow side of the sky; 0 is pure single scattering, which reads too black at sunset.
-    multi_scatter: f32 = 0.35,
+    multi_scatter: f32 = 0.10,
     /// The aerial pass runs a thinner medium than the sky (see u_beta_scale).
     aerial_density: f32 = 0.10,
 };
@@ -70,6 +70,7 @@ const common_glsl =
     \\// of real air: the aerial pass uses a thinner medium or every island 200 m away washes to white.
     \\uniform float u_beta_scale;
     \\uniform sampler2D u_transmittance;
+    \\uniform sampler2D u_multi_scatter_lut;
     \\
     \\vec2 raySphere(vec3 ro, vec3 rd, float radius) {
     \\    float b = dot(ro, rd);
@@ -112,12 +113,23 @@ const common_glsl =
     \\                     + vec3(0.0, cos(zenith), 0.0));
     \\}
     \\
+    \\// Multiple-scattering contribution at a point: the LUT is indexed by the sun zenith cosine and
+    \\// the altitude, exactly the paper's parameterisation.
+    \\vec3 multiScatter(vec3 pos, vec3 sun_dir) {
+    \\    float r = max(length(pos), u_rg + 0.001);
+    \\    float h = (r - u_rg) / (u_rt - u_rg);
+    \\    float mu_s = dot(normalize(pos), sun_dir);
+    \\    return texture(u_multi_scatter_lut, vec2(clamp(mu_s * 0.5 + 0.5, 0.0, 1.0),
+    \\                                               clamp(h, 0.0, 1.0))).rgb;
+    \\}
+    \\
     \\// Single scattering along a ray from `ro`, out to `t_max`, plus the multiple-scattering lift.
     \\// `tau` comes back so the aerial pass can store the transmittance alongside the in-scatter.
     \\vec3 skyRadianceIntegral(vec3 ro, vec3 rd, float t_max, out vec3 tau_out) {
     \\    vec3 rayleigh = vec3(0.0);
     \\    vec3 mie = vec3(0.0);
     \\    vec3 tau = vec3(0.0);
+    \\    vec3 multi_acc = vec3(0.0);
     \\    const int STEPS = 40;
     \\    float dt = max(t_max, 0.0) / float(STEPS);
     \\    for (int i = 0; i < STEPS; ++i) {
@@ -132,17 +144,15 @@ const common_glsl =
     \\        // which is why it washed every distant surface toward white.
     \\        rayleigh += u_beta_r * dens.x * u_beta_scale * energy * dt;
     \\        mie += u_beta_m * dens.y * u_beta_scale * energy * dt;
+    \\        vec3 ms = multiScatter(p, u_sun_dir) * u_sun_intensity;
+    \\        multi_acc += (u_beta_r * dens.x + vec3(u_beta_m * dens.y)) * u_beta_scale * ms * dt;
     \\    }
     \\    float mu = dot(rd, u_sun_dir);
     \\    vec3 single = (rayleigh * phaseRayleigh(mu) + mie * phaseMie(mu, u_mie_g)) * u_sun_intensity;
-    \\    // Multiple scattering: an isotropic fraction of the mean sky, tinted by the same ratios. A
-    \\    // full LUT (Hillaire) is a fourth pass; at this scale this keeps the shadow side alive.
-    \\    // Multiple scattering accumulates along the path like the single scattering does, so it is
-    \\    // scaled by the same transmittance. Without this the aerial pass added a path-independent
-    \\    // glow to every pixel, and the whole world washed out to white.
-    \\    vec3 multi = (rayleigh + mie) * u_sun_intensity * u_multi_scatter * (1.0 - exp(-tau.g));
+    \\    // Multiple scattering from the LUT (paper eq. 11): sigma_s * Psi_ms * E, accumulated along the
+    \\    // same path. It varies slowly, but it is per-point, so it belongs in the loop.
     \\    tau_out = tau;
-    \\    return single + multi;
+    \\    return single + multi_acc;
     \\}
 ;
 
@@ -277,17 +287,82 @@ fn phaseMie(mu: f32, g: f32) f32 {
     return (1.0 - g2) / (4.0 * std.math.pi * std.math.pow(f32, @max(1.0 + g2 - 2.0 * g * mu, 1e-4), 1.5));
 }
 
+
+/// Hillaire's multiple-scattering LUT (paper section 5.5): a 2D table indexed by the sun zenith
+/// cosine and the altitude. Each texel integrates the second-order scattered light over 16
+/// directions on the sphere and the isotropic energy transfer, then amplifies by the geometric
+/// series 1/(1 - f_ms). It replaces the flat "fraction of the single scattering" the first version
+/// used, which could not tell a noon sky from a twilight one.
+const multiscatter_frag =
+    \\#version 460 core
+    \\in vec2 v_ndc;
+    \\out vec4 frag_colour;
+    \\void main() {
+    \\    vec2 uv = v_ndc * 0.5 + 0.5;
+    \\    float mu_s = clamp(uv.x * 2.0 - 1.0, -1.0, 1.0);
+    \\    // A tiny altitude bias keeps the sample inside the atmosphere.
+    \\    float h = clamp(uv.y, 0.0, 1.0) * (u_rt - u_rg - 1.0) + 1.0;
+    \\    vec3 ro = vec3(0.0, u_rg + h, 0.0);
+    \\    vec3 sun_dir = vec3(sqrt(max(1.0 - mu_s * mu_s, 0.0)), mu_s, 0.0);
+    \\
+    \\    const int N = 16;
+    \\    const int STEPS = 24;
+    \\    vec3 L2 = vec3(0.0);
+    \\    float f_sum = 0.0;
+    \\    for (int i = 0; i < N; ++i) {
+    \\        // Fibonacci sphere: even coverage without a random table.
+    \\        float fi = (float(i) + 0.5) / float(N);
+    \\        float z = 1.0 - 2.0 * fi;
+    \\        float rr = sqrt(max(1.0 - z * z, 0.0));
+    \\        float phi = float(i) * 2.39996323;
+    \\        vec3 dir = vec3(rr * cos(phi), z, rr * sin(phi));
+    \\
+    \\        float t_top = raySphere(ro, dir, u_rt).y;
+    \\        float ground = raySphere(ro, dir, u_rg).x;
+    \\        float t_max = max(ground > 0.0 ? min(t_top, ground) : t_top, 0.0);
+    \\        float dt = t_max / float(STEPS);
+    \\
+    \\        vec3 acc = vec3(0.0);
+    \\        vec3 tau = vec3(0.0);
+    \\        float transfer = 0.0;
+    \\        for (int j = 0; j < STEPS; ++j) {
+    \\            vec3 p = ro + dir * ((float(j) + 0.5) * dt);
+    \\            float r = max(length(p), u_rg + 0.001);
+    \\            vec2 dens = densityAt(r - u_rg);
+    \\            vec3 sigma_s = u_beta_r * dens.x + vec3(u_beta_m * dens.y);
+    \\            vec3 ext = u_beta_r * dens.x + vec3(u_beta_m_ext * dens.y);
+    \\            vec3 t_sun = transmittanceToSpace(r, dot(normalize(p), sun_dir));
+    \\            float mu = dot(dir, sun_dir);
+    \\            acc += sigma_s * exp(-tau) * t_sun * (phaseRayleigh(mu) + phaseMie(mu, u_mie_g)) * dt;
+    \\            // Transfer: how much of the light scattered around this point reaches the sample.
+    \\            transfer += sigma_s.r * exp(-tau.r) * dt;
+    \\            tau += ext * dt;
+    \\        }
+    \\        L2 += acc;
+    \\        f_sum += transfer;
+    \\    }
+    \\    L2 /= float(N);
+    \\    f_sum /= float(N);
+    \\    // Infinite scattering as a geometric series; clamped so a thick medium cannot diverge.
+    \\    float F = 1.0 / max(1.0 - f_sum, 0.05);
+    \\    frag_colour = vec4(L2 * F * u_multi_scatter, 1.0);
+    \\}
+;
+
 pub const SkyModel = struct {
     params: Params = .{},
 
     transmittance_tex: u32 = 0,
     transmittance_fbo: u32 = 0,
+    multi_tex: u32 = 0,
+    multi_fbo: u32 = 0,
     skyview_tex: u32 = 0,
     skyview_fbo: u32 = 0,
     aerial_tex: u32 = 0,
     aerial_fbo: u32 = 0,
 
     transmittance_program: Shader = undefined,
+    multiscatter_program: Shader = undefined,
     skyview_program: Shader = undefined,
     aerial_program: Shader = undefined,
     vao: u32 = 0,
@@ -298,6 +373,8 @@ pub const SkyModel = struct {
     last_eye_alt: f32 = -1e9,
 
     pub const TRANSMITTANCE_W: i32 = 128;
+    pub const MULTI_W: i32 = 32;
+    pub const MULTI_H: i32 = 32;
     pub const TRANSMITTANCE_H: i32 = 64;
     pub const SKYVIEW_W: i32 = 128;
     pub const SKYVIEW_H: i32 = 64;
@@ -309,19 +386,23 @@ pub const SkyModel = struct {
         var self: SkyModel = .{};
         const vs = @embedFile("../shaders/sky_vert.vert");
         self.transmittance_program = try Shader.init(vs, try splice(transmittance_frag));
+        self.multiscatter_program = try Shader.init(vs, try splice(multiscatter_frag));
         self.skyview_program = try Shader.init(vs, try splice(skyview_frag));
         self.aerial_program = try Shader.init(vs, try splice(aerial_frag));
 
         gl.GenVertexArrays(1, @ptrCast(&self.vao));
         self.transmittance_tex = try makeTexture(gl.TEXTURE_2D, TRANSMITTANCE_W, TRANSMITTANCE_H, 0);
+        self.multi_tex = try makeTexture(gl.TEXTURE_2D, MULTI_W, MULTI_H, 0);
         self.skyview_tex = try makeTexture(gl.TEXTURE_2D, SKYVIEW_W, SKYVIEW_H, 0);
         self.aerial_tex = try makeTexture(gl.TEXTURE_3D, AERIAL_W, AERIAL_H, AERIAL_D);
 
         gl.GenFramebuffers(1, @ptrCast(&self.transmittance_fbo));
+        gl.GenFramebuffers(1, @ptrCast(&self.multi_fbo));
         gl.GenFramebuffers(1, @ptrCast(&self.skyview_fbo));
         gl.GenFramebuffers(1, @ptrCast(&self.aerial_fbo));
 
         self.setCommon(&self.transmittance_program);
+        self.setCommon(&self.multiscatter_program);
         self.setCommon(&self.skyview_program);
         self.setCommon(&self.aerial_program);
         gl.BindFramebuffer(gl.FRAMEBUFFER, 0);
@@ -475,6 +556,18 @@ pub fn radiancePath(self: *const SkyModel, sun_dir: [3]f32, altitude: f32, dir: 
             gl.DrawArrays(gl.TRIANGLES, 0, 3);
         }
 
+        if (!self.built) {
+            // Multiple-scattering LUT: depends on the medium and the sun zenith only, so it is built
+            // once alongside the transmittance table.
+            gl.BindFramebuffer(gl.FRAMEBUFFER, self.multi_fbo);
+            gl.FramebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, self.multi_tex, 0);
+            gl.Viewport(0, 0, MULTI_W, MULTI_H);
+            self.multiscatter_program.use();
+            self.multiscatter_program.setFloat("u_multi_scatter", self.params.multi_scatter);
+            bindTex(0, "u_transmittance", self.transmittance_tex, &self.multiscatter_program);
+            gl.DrawArrays(gl.TRIANGLES, 0, 3);
+        }
+
         gl.BindFramebuffer(gl.FRAMEBUFFER, self.skyview_fbo);
         gl.FramebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, self.skyview_tex, 0);
         gl.Viewport(0, 0, SKYVIEW_W, SKYVIEW_H);
@@ -483,6 +576,7 @@ pub fn radiancePath(self: *const SkyModel, sun_dir: [3]f32, altitude: f32, dir: 
         self.skyview_program.setFloat("u_eye_altitude", eye_altitude);
         self.skyview_program.setFloat("u_multi_scatter", self.params.multi_scatter);
         bindTex(0, "u_transmittance", self.transmittance_tex, &self.skyview_program);
+        bindTex(1, "u_multi_scatter_lut", self.multi_tex, &self.skyview_program);
         gl.DrawArrays(gl.TRIANGLES, 0, 3);
 
         gl.BindFramebuffer(gl.FRAMEBUFFER, 0);
@@ -508,6 +602,7 @@ pub fn radiancePath(self: *const SkyModel, sun_dir: [3]f32, altitude: f32, dir: 
         self.aerial_program.setFloat("u_multi_scatter", self.params.multi_scatter);
         self.aerial_program.setFloat("u_beta_scale", self.params.aerial_density);
         bindTex(0, "u_transmittance", self.transmittance_tex, &self.aerial_program);
+        bindTex(1, "u_multi_scatter_lut", self.multi_tex, &self.aerial_program);
         for (0..AERIAL_D) |slice| {
             gl.FramebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, self.aerial_tex, 0, @intCast(slice));
             if (!self.aerial_checked) {
@@ -540,12 +635,15 @@ pub fn radiancePath(self: *const SkyModel, sun_dir: [3]f32, altitude: f32, dir: 
     pub fn deinit(self: *SkyModel) void {
         if (self.transmittance_tex != 0) gl.DeleteTextures(1, @ptrCast(&self.transmittance_tex));
         if (self.skyview_tex != 0) gl.DeleteTextures(1, @ptrCast(&self.skyview_tex));
+        if (self.multi_tex != 0) gl.DeleteTextures(1, @ptrCast(&self.multi_tex));
         if (self.aerial_tex != 0) gl.DeleteTextures(1, @ptrCast(&self.aerial_tex));
         if (self.transmittance_fbo != 0) gl.DeleteFramebuffers(1, @ptrCast(&self.transmittance_fbo));
         if (self.skyview_fbo != 0) gl.DeleteFramebuffers(1, @ptrCast(&self.skyview_fbo));
+        if (self.multi_fbo != 0) gl.DeleteFramebuffers(1, @ptrCast(&self.multi_fbo));
         if (self.aerial_fbo != 0) gl.DeleteFramebuffers(1, @ptrCast(&self.aerial_fbo));
         if (self.vao != 0) gl.DeleteVertexArrays(1, @ptrCast(&self.vao));
         self.transmittance_program.deinit();
+        self.multiscatter_program.deinit();
         self.skyview_program.deinit();
         self.aerial_program.deinit();
         self.* = .{};

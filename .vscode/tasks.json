@@ -1,0 +1,39 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "build: release",
+      "type": "shell",
+      "command": "zig build -Doptimize=ReleaseFast",
+      "options": { "cwd": "${workspaceFolder}" },
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": ["$zig"]
+    },
+    {
+      "label": "build: debug",
+      "type": "shell",
+      "command": "zig build",
+      "options": { "cwd": "${workspaceFolder}" },
+      "group": "build",
+      "problemMatcher": ["$zig"]
+    },
+    {
+      "label": "run: release",
+      "type": "shell",
+      "command": "./zig-out/bin/voxel-zig",
+      "options": { "cwd": "${workspaceFolder}" },
+      "dependsOn": ["build: release"],
+      "group": { "kind": "test", "isDefault": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "run: debug",
+      "type": "shell",
+      "command": "./zig-out/bin/voxel-zig",
+      "options": { "cwd": "${workspaceFolder}" },
+      "dependsOn": ["build: debug"],
+      "group": "test",
+      "problemMatcher": []
+    }
+  ]
+}
