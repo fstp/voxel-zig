@@ -468,6 +468,58 @@ pub fn main(init: std.process.Init) !void {
             }
         }
         std.debug.print("prop check: worst prop is {d:.2} m above the field at ({d:.0},{d:.0}) y {d:.1}\n", .{ worst, wx, wz, wy });
+        // The props and the terrain must cover the same rect. A mismatch here is what puts a band of
+        // props at heights that belong to a different part of the world.
+        var lo_x: f32 = 1e9;
+        var hi_x: f32 = -1e9;
+        var lo_z: f32 = 1e9;
+        var hi_z: f32 = -1e9;
+        inline for (.{ scatter.rocks, scatter.snow, scatter.trees }) |list| {
+            for (list.items) |p| {
+                lo_x = @min(lo_x, p.pos[0]);
+                hi_x = @max(hi_x, p.pos[0]);
+                lo_z = @min(lo_z, p.pos[2]);
+                hi_z = @max(hi_z, p.pos[2]);
+            }
+        }
+        // For the highest props, the nearest terrain VERTEX in the built mesh. This is the check
+        // that separates "the rock is above a hole in the mesh" from "the ground behind the crest is
+        // simply hidden".
+        {
+            var probe_list = scatter.rocks.items;
+            var count: usize = 0;
+            while (count < 6 and count < probe_list.len) : (count += 1) {
+                var bi: usize = count;
+                for (count + 1..probe_list.len) |i| {
+                    if (probe_list[i].pos[1] > probe_list[bi].pos[1]) bi = i;
+                }
+                const tmp = probe_list[count];
+                probe_list[count] = probe_list[bi];
+                probe_list[bi] = tmp;
+                const p = probe_list[count];
+                var best_d2: f32 = 1e18;
+                var best_y: f32 = 0;
+                for (all_verts_s) |v| {
+                    const dx = v.pos[0] - p.pos[0];
+                    const dz = v.pos[2] - p.pos[2];
+                    const d2 = dx * dx + dz * dz;
+                    if (d2 < best_d2) {
+                        best_d2 = d2;
+                        best_y = v.pos[1];
+                    }
+                }
+                std.debug.print("rock {d:.0},{d:.0}: y {d:.1}  nearest mesh y {d:.1}  ({d:.2} m away)\n", .{
+                    p.pos[0], p.pos[2], p.pos[1], best_y, @sqrt(best_d2),
+                });
+            }
+        }
+        std.debug.print("prop rect: x {d:.0}..{d:.0}  z {d:.0}..{d:.0}   patch: x {d:.0}..{d:.0}  z {d:.0}..{d:.0}\n", .{
+            lo_x, hi_x, lo_z, hi_z,
+            @as(f32, @floatFromInt(patch_origin * @as(i32, @intCast(CHUNK)))),
+            @as(f32, @floatFromInt((patch_origin + PATCH) * @as(i32, @intCast(CHUNK)))),
+            @as(f32, @floatFromInt(patch_origin_z * @as(i32, @intCast(CHUNK)))),
+            @as(f32, @floatFromInt((patch_origin_z + PATCH) * @as(i32, @intCast(CHUNK)))),
+        });
     }
     // VOXEL_PROP_DUMP=1 lists the largest rocks of the starting patch with their world positions.
     // Verification poses need a boulder that is provably in frame: aiming by eye kept producing
@@ -873,6 +925,24 @@ pub fn main(init: std.process.Init) !void {
     const water_reflect = if (init.environ_map.get("VOXEL_WATER_REFLECT")) |raw| !(raw.len > 0 and raw[0] == '0') else true;
     // VOXEL_WATER_DEBUG=1 blits the reflection target; =2 makes the water shader output the
     // reflection it sampled, which is what shows a UV mistake from a faint reflection.
+    // VOXEL_PROP_HIDE="rocks,snow": skip individual prop classes in the main pass. Small and blunt on
+    // purpose - it is how the draw that produces a stray object gets identified.
+    const prop_hide = struct {
+        fn has(raw: ?[]const u8, name: []const u8) bool {
+            const r = raw orelse return false;
+            var it = std.mem.tokenizeScalar(u8, r, ',');
+            while (it.next()) |tok| {
+                if (std.mem.eql(u8, std.mem.trim(u8, tok, " "), name)) return true;
+            }
+            return false;
+        }
+    };
+    const hide_raw = init.environ_map.get("VOXEL_PROP_HIDE");
+    const hide_trees = prop_hide.has(hide_raw, "trees");
+    const hide_rocks = prop_hide.has(hide_raw, "rocks");
+    const hide_bushes = prop_hide.has(hide_raw, "bushes");
+    const hide_snow = prop_hide.has(hide_raw, "snow");
+    const hide_shore = prop_hide.has(hide_raw, "shore");
     const water_debug_mode: u2 = if (init.environ_map.get("VOXEL_WATER_DEBUG")) |raw|
         (if (raw.len > 0 and raw[0] == '2') @as(u2, 2) else @as(u2, 1))
     else
@@ -1330,11 +1400,11 @@ pub fn main(init: std.process.Init) !void {
         }
         q_grass.end();
         q_props.begin();
-        props.drawTrees(vp, camera.position, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow, scatter.trees.items);
-        props.drawRocksWithHero(alloc, vp, camera.position, player.forward(), lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow);
-        props.drawBushes(vp, camera.position, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow);
-        props.drawSnow(vp, camera.position, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow);
-        props.drawShore(vp, camera.position, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow);
+        if (!hide_trees) props.drawTrees(vp, camera.position, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow, scatter.trees.items);
+        if (!hide_rocks) props.drawRocksWithHero(alloc, vp, camera.position, player.forward(), lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow);
+        if (!hide_bushes) props.drawBushes(vp, camera.position, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow);
+        if (!hide_snow) props.drawSnow(vp, camera.position, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow);
+        if (!hide_shore) props.drawShore(vp, camera.position, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow);
 
         q_props.end();
         // Planar reflection (ADR 0065): the scene once more from a camera mirrored across the water

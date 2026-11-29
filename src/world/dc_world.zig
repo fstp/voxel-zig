@@ -253,7 +253,11 @@ pub fn meshChunkInto(
     // border cell is evaluated from the same values) and the slab is tall enough for the peaks near
     // 87. It is not what fixes the border holes - the gradient stencil in the skirt does that; see
     // the skirt comment below.
-    const ny_cells: usize = 71; // y 20..92: covers the terrain's peak near 87 with room below
+    // The slab must cover the height field's whole range: heightAt peaks near 120 since the ridged
+    // mountains went in, and anything above the slab is not meshed at all - the summit is simply
+    // missing, which reads as a flat top and leaves props placed on the real surface floating in
+    // the air above the cut. It was 71 cells (y 20..92) tuned to the old 73 m terrain.
+    const ny_cells: usize = 116; // y 20..136
     const y_base: f32 = 20.0;
     // TWO skirt cells each side, and that number is a correctness requirement, not a tuning knob.
     // A duplicated border cell is meshed by both chunks; its copies agree only if the QEF sees the

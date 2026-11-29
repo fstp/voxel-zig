@@ -618,6 +618,20 @@ pub fn build(
 /// Props only (trees, bushes, rocks, snow, shore) for the patch whose south-west corner is
 /// `(min_x, min_z)` and whose side is `size` (normally 256 m). Blades come from `buildBladesCell`;
 /// the app streams those per 32 m partition, this stays a whole-patch build because it is cheap.
+/// Props must lie on the terrain that is actually drawn. The scatter loops run over world-anchored
+/// lattices and radius gates, so the outermost accepted cell can sit metres outside the patch rect -
+/// with no terrain under it, it floats against the sky (that is what a band of rocks above a ridge
+/// turned out to be). Clip rather than trust the loops.
+fn clipToRect(list: *std.ArrayList(Prop), min_x: f32, min_z: f32, max_x: f32, max_z: f32) void {
+    var w: usize = 0;
+    for (list.items) |p| {
+        if (p.pos[0] < min_x or p.pos[0] > max_x or p.pos[2] < min_z or p.pos[2] > max_z) continue;
+        list.items[w] = p;
+        w += 1;
+    }
+    list.shrinkRetainingCapacity(w);
+}
+
 pub fn buildProps(
     alloc: std.mem.Allocator,
     edits: []const dcw.Edit,
@@ -960,6 +974,13 @@ pub fn buildProps(
         }
     }
 
+    const max_x = min_x + size;
+    const max_z = min_z + size;
+    clipToRect(&out.trees, min_x, min_z, max_x, max_z);
+    clipToRect(&out.bushes, min_x, min_z, max_x, max_z);
+    clipToRect(&out.rocks, min_x, min_z, max_x, max_z);
+    clipToRect(&out.snow, min_x, min_z, max_x, max_z);
+    clipToRect(&out.shore, min_x, min_z, max_x, max_z);
     return out;
 }
 
