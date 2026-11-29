@@ -89,6 +89,10 @@ pub const Stream = struct {
     skipped_cells: usize = 0,
     /// Cumulative cells recovered from the skipped state (ADR 0063).
     recovered_cells: usize = 0,
+    /// Compaction runs: each one re-uploads every live range, so the count and the cells moved are
+    /// the first thing to look at when a single frame blows up.
+    compactions: usize = 0,
+    last_compact_cells: usize = 0,
     /// In-flight generation; awaited before the job object is reused.
     job: ?std.Io.Future(void) = null,
     job_ptr: ?*Job = null,
@@ -460,10 +464,13 @@ pub const Stream = struct {
             if (p.live and p.blades.items.len != 0) total += p.blades.items.len;
         }
         if (total > self.capacity) return error.BufferFull;
+        self.compactions += 1;
+        self.last_compact_cells = 0;
         self.free.clearRetainingCapacity();
         self.used = 0;
         for (self.parts.items) |*p| {
             if (!p.live or p.blades.items.len == 0) continue;
+            self.last_compact_cells += 1;
             const r = self.allocSlot(p.blades.items.len) orelse return error.BufferFull;
             p.slot = r;
             try uploads.append(alloc, .{ .offset = r.start, .blades = p.blades.items });

@@ -3,7 +3,9 @@ const std = @import("std");
 /// Build graph for voxel-zig.
 ///
 /// `zig build`      -> compile the exe into zig-out/bin/voxel-zig
-/// `zig build run`  -> build and run it
+/// `zig build run`  -> build and run it (Debug: streaming stalls ~200 ms per patch, see ADR 0064)
+/// `zig build run -Doptimize=ReleaseFast` -> play. This is the only mode that holds 60 fps while
+///                    the world streams in; the exe also warns at startup when it is not fast.
 /// `zig build test` -> run unit tests from the engine module and the exe
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});

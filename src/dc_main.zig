@@ -181,7 +181,16 @@ pub fn main(init: std.process.Init) !void {
     defer _ = debug_allocator.deinit();
     const alloc = debug_allocator.allocator();
 
-    std.debug.print("dc spike {s}\n", .{BUILD_TAG});
+    std.debug.print("dc spike {s}  {s}\n", .{ BUILD_TAG, @tagName(@import("builtin").mode) });
+    // Debug is ~10x slower on the streaming path: a patch swap that costs 20 ms in ReleaseFast costs
+    // 200+ in Debug, which reads as "fps drops to 7 when a new area loads". Say so once, loudly.
+    if (@import("builtin").mode != .fast) {
+        std.debug.print(
+            "WARNING: this is a {s} build. Streaming costs ~10x more than ReleaseFast and will stall " ++
+                "for ~200 ms per patch; build with -Doptimize=ReleaseFast to play.\n",
+            .{@tagName(@import("builtin").mode)},
+        );
+    }
 
     // 4K by default: the point of the viewer is surface detail, and the panel is 3840x2160 at
     // 120 Hz. VOXEL_DC_SIZE=WxH overrides it for a quick low-res run.
@@ -935,7 +944,21 @@ pub fn main(init: std.process.Init) !void {
             // Not gated on `taken`: a recovered (previously skipped) cell appends uploads without a
             // job having landed.
             if (uploads.items.len > 0) {
-                for (uploads.items) |u| grass.uploadRange(u.offset, u.blades);
+                const up_t = nowNsIo(io);
+                var bytes: usize = 0;
+                for (uploads.items) |u| {
+                    grass.uploadRange(u.offset, u.blades);
+                    bytes += u.blades.len * @sizeOf(@TypeOf(u.blades[0]));
+                }
+                const up_ms = @as(f64, @floatFromInt(nowNsIo(io) - up_t)) / 1e6;
+                // Anything over a couple of megabytes is worth a line: a compaction re-uploads the
+                // whole live set in one frame.
+                if (bytes > 2_000_000 or up_ms > 4.0) {
+                    std.debug.print("blades: upload {d} ranges, {d:.1} MB in {d:.2} ms  (compactions {d}, last moved {d} cells)\n", .{
+                        uploads.items.len, @as(f64, @floatFromInt(bytes)) / 1e6, up_ms,
+                        stream.compactions, stream.last_compact_cells,
+                    });
+                }
                 uploads.clearRetainingCapacity();
             }
             stream_update_ms = stream.last_wait_ms;
