@@ -31,32 +31,58 @@ const vertex_src =
     \\out vec3 v_normal;
     \\out float v_wave;
     \\
-    \\// Deep-water Gerstner sum: four wave trains whose horizontal motion (the Q term) sharpens the
-    \\// crests instead of leaving rolling sine hills. Wavelengths are chosen against the grid: 58 m
-    \\// and 23 m are resolved by 2.67 m cells, 11 m is marginal, 5.5 m only adds chop near the eye.
-    \\// Amplitude fades with distance so the far field cannot alias into a shimmering mess.
+    \\// Deep-water Gerstner sum whose horizontal motion (the Q term) sharpens the crests instead of
+    \\// leaving rolling sine hills. Wavelengths are chosen against the 2.67 m grid: 58/37/23 m are
+    \\// resolved anywhere, 15 m is marginal, 9.5 and 6.1 m only add chop near the eye. Amplitude
+    \\// fades with distance so the far field cannot alias into a shimmering mess.
+    \\float hashV(vec2 p) {
+    \\    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+    \\}
+    \\float noiseV(vec2 p) {
+    \\    vec2 i = floor(p);
+    \\    vec2 f = fract(p);
+    \\    vec2 u = f * f * (3.0 - 2.0 * f);
+    \\    return mix(mix(hashV(i), hashV(i + vec2(1.0, 0.0)), u.x),
+    \\               mix(hashV(i + vec2(0.0, 1.0)), hashV(i + vec2(1.0, 1.0)), u.x), u.y);
+    \\}
+    \\
     \\void gerstner(vec2 p, float t, float fade_long, float fade_short, out vec3 disp, out vec3 n) {
-    \\    vec2 dirs[4] = vec2[4](normalize(vec2(1.0, 0.30)), normalize(vec2(0.70, -0.70)),
-    \\                           normalize(vec2(-0.30, 1.0)), normalize(vec2(0.20, 0.95)));
-    \\    float lam[4] = float[4](58.0, 23.0, 11.0, 5.5);
-    \\    float amp[4] = float[4](0.24, 0.19, 0.085, 0.035);
-    \\    float q[4]   = float[4](0.45, 0.45, 0.40, 0.35);
+    \\    // SIX trains, wavelengths deliberately non-harmonic. With four, and two of them dominant,
+    \\    // the crests stay parallel across the whole sea, and at a grazing angle the sky reflected off
+    \\    // them reads as light stripes. More trains would also do it; these six plus the weather
+    \\    // fields below are enough to stop the eye finding the grid.
+    \\    vec2 dirs[6] = vec2[6](normalize(vec2(1.0, 0.30)), normalize(vec2(0.70, -0.70)),
+    \\                           normalize(vec2(-0.30, 1.0)), normalize(vec2(0.20, 0.95)),
+    \\                           normalize(vec2(0.93, -0.36)), normalize(vec2(-0.62, -0.78)));
+    \\    float lam[6] = float[6](58.0, 37.0, 23.0, 15.0, 9.5, 6.1);
+    \\    float amp[6] = float[6](0.150, 0.115, 0.100, 0.070, 0.045, 0.028);
+    \\    float q[6]   = float[6](0.45, 0.45, 0.45, 0.42, 0.40, 0.35);
+    \\    // Weather: two slow fields bend the train directions and thin the crests, so no two stretches
+    \\    // of sea are the same corrugation and the pattern cannot repeat across a whole basin.
+    \\    float w1 = noiseV(p * 0.0045);
+    \\    float w2 = noiseV(p * 0.013 + vec2(7.0, 3.0));
+    \\    float ang = (w1 - 0.5) * 0.75;
+    \\    float ca = cos(ang), sa = sin(ang);
+    \\    float calm = 0.70 + 0.30 * w2;
     \\    disp = vec3(0.0);
     \\    vec3 tx = vec3(1.0, 0.0, 0.0);
     \\    vec3 tz = vec3(0.0, 0.0, 1.0);
-    \\    for (int i = 0; i < 4; ++i) {
+    \\    for (int i = 0; i < 6; ++i) {
+    \\        float rot = (i < 3) ? 1.0 : -0.7;
+    \\        float cr = cos(ang * rot), sr = sin(ang * rot);
+    \\        vec2 d = vec2(dirs[i].x * cr - dirs[i].y * sr, dirs[i].x * sr + dirs[i].y * cr);
     \\        float k = 6.2831853 / lam[i];
     \\        float w = sqrt(9.81 * k);
-    \\        float a = amp[i] * (i < 2 ? fade_long : fade_short);
-    \\        float f = k * dot(dirs[i], p) - w * t;
+    \\        float a = amp[i] * (i < 3 ? fade_long : fade_short) * calm;
+    \\        float f = k * dot(d, p) - w * t;
     \\        float s = sin(f);
     \\        float c = cos(f);
     \\        float qa = q[i] * a;
-    \\        disp.x += qa * dirs[i].x * c;
-    \\        disp.z += qa * dirs[i].y * c;
+    \\        disp.x += qa * d.x * c;
+    \\        disp.z += qa * d.y * c;
     \\        disp.y += a * s;
-    \\        tx += vec3(-qa * dirs[i].x * dirs[i].x * s, a * dirs[i].x * c, -qa * dirs[i].x * dirs[i].y * s);
-    \\        tz += vec3(-qa * dirs[i].x * dirs[i].y * s, a * dirs[i].y * c, -qa * dirs[i].y * dirs[i].y * s);
+    \\        tx += vec3(-qa * d.x * d.x * s, a * d.x * c, -qa * d.x * d.y * s);
+    \\        tz += vec3(-qa * d.x * d.y * s, a * d.y * c, -qa * d.y * d.y * s);
     \\    }
     \\    n = normalize(cross(tz, tx));
     \\}
@@ -105,8 +131,11 @@ const fragment_src =
     \\uniform float u_reflect;
     \\uniform sampler2D u_scene;
     \\uniform float u_refract;
+    \\uniform float u_far_on;      // 0 = no far-water ripple (A/B for the banding)
+    \\uniform float u_chop_on;     // 0 = no near chop (A/B for the banding)
     \\uniform vec2 u_screen;
     \\uniform float u_debug;
+    \\uniform float u_term;        // 1 = depth, 2 = foam, 3 = fresnel (diagnostic)
     \\out vec4 frag_colour;
     \\float shadowCascade(mat4 lvp, sampler2D map, vec3 world, vec3 n) {
     \\    vec4 lp = lvp * vec4(world + n * 0.10, 1.0);
@@ -145,24 +174,6 @@ const fragment_src =
     \\}
     \\
     \\// Short crested chop on top of the Gerstner normal.
-    \\vec3 detailNormal(vec3 n, vec2 p, float t, float dist) {
-    \\    vec2 d1 = normalize(vec2(0.8, 0.6));
-    \\    vec2 d2 = normalize(vec2(-0.6, 0.8));
-    \\    // Sub-metre chop can only be resolved close to the eye. Left in at distance it aliases into a
-    \\    // checkerboard on the specular, which is exactly what the first version did.
-    \\    float near_amp = 0.075 * (1.0 - smoothstep(18.0, 75.0, dist));
-    \\    float f1 = sin(dot(p, d1) * 2.9 + t * 2.4);
-    \\    float f2 = sin(dot(p, d2) * 5.3 - t * 3.1);
-    \\    float f3 = sin(dot(p, d1) * 9.7 + dot(p, d2) * 3.9 + t * 4.6);
-    \\    n = normalize(n + vec3(d1.x * (f1 + 0.5 * f3), 0.0, d1.y * (f1 + 0.5 * f3)) * near_amp * 2.0);
-    \\    n = normalize(n + vec3(d2.x * f2, 0.0, d2.y * f2) * near_amp * 1.6);
-    \\    // One broad ripple carries the surface out to the fog without aliasing.
-    \\    float far_amp = 0.045 * (1.0 - smoothstep(60.0, 240.0, dist));
-    \\    float f4 = sin(dot(p, d2) * 0.85 + dot(p, d1) * 0.3 + t * 0.8);
-    \\    n = normalize(n + vec3(d2.x * f4, 0.0, d2.y * f4) * far_amp);
-    \\    return n;
-    \\}
-    \\
     \\float hash21(vec2 p) {
     \\    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
     \\}
@@ -172,6 +183,41 @@ const fragment_src =
     \\    vec2 u = f * f * (3.0 - 2.0 * f);
     \\    return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
     \\               mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x), u.y);
+    \\}
+    \\
+    \\// Short crested chop on top of the Gerstner normal.
+    \\vec3 detailNormal(vec3 n, vec2 p, float t, float dist) {
+    \\    vec2 d1 = normalize(vec2(0.8, 0.6));
+    \\    vec2 d2 = normalize(vec2(-0.6, 0.8));
+    \\    // Sub-metre chop can only be resolved close to the eye. Left in at distance it aliases into a
+    \\    // checkerboard on the specular, which is exactly what the first version did.
+    \\    float near_amp = 0.075 * (1.0 - smoothstep(18.0, 75.0, dist)) * u_chop_on;
+    \\    // Chop from the gradient of value noise, NOT from sines. Three fixed-frequency sines are a
+    \\    // corrugation: at any angle where the eye takes in the whole surface they read as fine
+    \\    // parallel lines, and no combination of them stops looking like a machined sheet.
+    \\    const float e = 0.35;
+    \\    vec2 q1 = p * 0.90 + vec2(t * 0.21, -t * 0.15);
+    \\    vec2 q2 = p * 2.35 - vec2(t * 0.33, t * 0.27);
+    \\    float a0 = vnoise(q1), ax = vnoise(q1 + vec2(e, 0.0)), az = vnoise(q1 + vec2(0.0, e));
+    \\    float b0 = vnoise(q2), bx = vnoise(q2 + vec2(e, 0.0)), bz = vnoise(q2 + vec2(0.0, e));
+    \\    vec2 gr1 = vec2(ax - a0, az - a0) / e;
+    \\    vec2 gr2 = vec2(bx - b0, bz - b0) / e;
+    \\    n = normalize(n + vec3(gr1.x, 0.0, gr1.y) * near_amp * 0.55);
+    \\    n = normalize(n + vec3(gr2.x, 0.0, gr2.y) * near_amp * 0.22);
+    \\    // Far-water ripple. A SINGLE sine here is what put parallel light bands across the sea at
+    \\    // grazing angles: one direction, one wavelength, so the reflection distortion became a
+    \\    // corrugation. Three trains at incommensurate angles and wavelengths, phase-modulated by
+    \\    // noise, read as chop instead of stripes.
+    \\    float far_amp = 0.040 * (1.0 - smoothstep(60.0, 260.0, dist)) * u_far_on;
+    \\    float ph = vnoise(p * 0.035 + vec2(t * 0.03, 0.0)) * 6.0;
+    \\    float g1 = sin(dot(p, normalize(vec2(0.90, 0.44))) * 0.72 + ph + t * 0.8);
+    \\    float g2 = sin(dot(p, normalize(vec2(-0.36, 0.93))) * 1.13 - ph * 0.7 - t * 1.1);
+    \\    float g3 = sin(dot(p, normalize(vec2(0.62, -0.78))) * 1.87 + ph * 0.4 + t * 1.4);
+    \\    vec2 slope_far = vec2(0.90, 0.44) * g1 * 0.5
+    \\                   + vec2(-0.36, 0.93) * g2 * 0.3
+    \\                   + vec2(0.62, -0.78) * g3 * 0.2;
+    \\    n = normalize(n + vec3(slope_far.x, 0.0, slope_far.y) * far_amp);
+    \\    return n;
     \\}
     \\
     \\void main() {
@@ -232,9 +278,18 @@ const fragment_src =
     \\    body *= mix(0.72, 1.0, shadow);
     \\    col += u_sun_colour * spec * shadow;
     \\
-    \\    // Shoreline foam: the thin band where the water meets the land.
-    \\    float foam = 1.0 - smoothstep(0.0, 0.45, depth);
-    \\    foam *= 0.55 + 0.45 * sin(v_world.x * 0.9 + v_world.z * 0.7 + u_time * 1.6);
+    \\    // Shoreline foam: the thin band where the water meets the land. Broken up by NOISE, never a
+    \\    // sine of world position: where the lagoon is shallower than the foam band the sine covered
+    \\    // the whole surface and drew parallel white stripes across it, which reads as a corrugated
+    \\    // sheet rather than water. Same mistake the crest foam had.
+    \\    // A RIBBON, not "whiter the shallower it gets". Inverting a threshold made every fragment
+    \\    // with depth ~0 fully foamed, and the grid covers the whole patch, so any flat ground at
+    \\    // sea level turned into a sheet of white. A band that peaks around 7 cm and falls to zero
+    \\    // both at the waterline and by 30 cm keeps the foam where a shoreline actually is.
+    \\    float foam = smoothstep(0.0, 0.06, depth) * (1.0 - smoothstep(0.09, 0.30, depth));
+    \\    float shore_n = vnoise(v_world.xz * 0.42 + vec2(u_time * 0.18, u_time * 0.11));
+    \\    shore_n = 0.65 * shore_n + 0.35 * vnoise(v_world.xz * 1.30 - vec2(u_time * 0.22, 0.0));
+    \\    foam *= 0.45 + 0.55 * smoothstep(0.32, 0.72, shore_n);
     \\    foam = max(foam, 0.0);
     \\    // Crest foam: whitecaps where the displaced surface is at the top of its swing, stronger in
     \\    // deep water (a shallow lagoon has no whitecaps, it has ripples).
@@ -248,6 +303,11 @@ const fragment_src =
     \\    col = mix(col, vec3(0.78, 0.84, 0.82), foam_total);
     \\    if (u_refract < 0.5) alpha = max(alpha, foam_total * 0.8);
     \\
+    \\    if (u_term > 1.5 && u_term < 2.5) { frag_colour = vec4(vec3(foam_total), 1.0); return; }
+    \\    if (u_term > 0.5 && u_term < 1.5) {
+    \\        frag_colour = vec4(vec3(clamp(depth / 3.0, 0.0, 1.0)), 1.0); return;
+    \\    }
+    \\    if (u_term > 2.5) { frag_colour = vec4(vec3(fresnel), 1.0); return; }
     \\    vec3 outc = pow(max(col, 0.0), vec3(0.4545));
     \\    vec3 ray = v_world - u_eye;
     \\    float dist = length(ray);
@@ -266,6 +326,14 @@ const fragment_src =
 
 /// Owns the sea program, the patch grid and its per-vertex depth buffer.
 pub const WaterRenderer = struct {
+    /// VOXEL_WATER_FAR=0 removes the far-water ripple, the A/B that proved the banding came
+    /// from one sine carrying the whole far field.
+    far_on: bool = true,
+    /// VOXEL_WATER_CHOP=0 removes the near chop, to separate it from the far ripple.
+    chop_on: bool = true,
+    /// VOXEL_WATER_TERM=1|2|3 paints depth, foam or fresnel. Painting one term full-screen is
+    /// what found the banding (it was the shore-foam sine, not the waves).
+    debug_term: f32 = 0,
     shader: Shader,
     /// Two slots: the draw reads `front` while the upload fills the other one, so a patch can be
     /// streamed in slices without ever showing a half-written grid (ADR 0057).
@@ -452,6 +520,9 @@ pub const WaterRenderer = struct {
         self.shader.setFloat("u_reflect", if (on) 1.0 else 0.0);
         const refract = refract_on and scene_tex != 0;
         self.shader.setFloat("u_refract", if (refract) 1.0 else 0.0);
+        self.shader.setFloat("u_far_on", if (self.far_on) 1.0 else 0.0);
+        self.shader.setFloat("u_chop_on", if (self.chop_on) 1.0 else 0.0);
+        self.shader.setFloat("u_term", self.debug_term);
         if (refract) {
             gl.ActiveTexture(gl.TEXTURE3);
             gl.BindTexture(gl.TEXTURE_2D, scene_tex);

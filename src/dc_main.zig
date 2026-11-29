@@ -815,6 +815,13 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var water = try WaterRenderer.init();
+    if (init.environ_map.get("VOXEL_WATER_FAR")) |raw| {
+        if (raw.len > 0 and raw[0] == '0') water.far_on = false;
+    }
+    if (init.environ_map.get("VOXEL_WATER_CHOP")) |raw| {
+        if (raw.len > 0 and raw[0] == '0') water.chop_on = false;
+    }
+    if (init.environ_map.get("VOXEL_WATER_TERM")) |raw| water.debug_term = std.fmt.parseFloat(f32, raw) catch 0;
     defer water.deinit();
     var shadow = try vz.gfx.ShadowRenderer.init();
     defer shadow.deinit();
@@ -1459,6 +1466,9 @@ pub fn main(init: std.process.Init) !void {
             scene_tex = water_scene.texture();
         }
 
+        const water_on = init.environ_map.get("VOXEL_WATER") == null or
+            (init.environ_map.get("VOXEL_WATER").?.len > 0 and init.environ_map.get("VOXEL_WATER").?[0] != '0');
+        if (water_on) {
         q_water.begin();
         water.draw(
             vp,
@@ -1487,6 +1497,7 @@ pub fn main(init: std.process.Init) !void {
         );
 
         q_water.end();
+        }
         // VOXEL_WATER_DEBUG=1: blit the reflection target to the screen. The only way to tell a
         // wrong mirrored camera from a reflection that is merely faint.
         if (water_reflect and water_debug_mode == 1 and reflect_tex != 0) {
