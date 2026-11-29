@@ -796,6 +796,9 @@ pub fn main(init: std.process.Init) !void {
     var q_reflect = GpuQuery{};
     var water_reflection = planar_reflection.PlanarReflection{};
     defer water_reflection.deinit();
+    var water_scene = planar_reflection.CopyTarget{};
+    defer water_scene.deinit();
+    const water_refract = if (init.environ_map.get("VOXEL_WATER_REFRACT")) |raw| !(raw.len > 0 and raw[0] == '0') else true;
     // VOXEL_WATER_REFLECT=0 turns the planar pass off; on by default (ADR 0065).
     const water_reflect = if (init.environ_map.get("VOXEL_WATER_REFLECT")) |raw| !(raw.len > 0 and raw[0] == '0') else true;
     // VOXEL_WATER_DEBUG=1 blits the reflection target; =2 makes the water shader output the
@@ -1306,6 +1309,15 @@ pub fn main(init: std.process.Init) !void {
             reflect_tex = water_reflection.texture();
         }
 
+        // Refraction source: the frame as drawn so far (terrain, grass, props), copied down. The
+        // water samples it with a wave-bent UV and composites opaquely (ADR 0066).
+        var scene_tex: u32 = 0;
+        if (water_refract) {
+            water_scene.ensure(@divTrunc(window.width, 2), @divTrunc(window.height, 2));
+            water_scene.blitFromScreen(window.width, window.height);
+            scene_tex = water_scene.texture();
+        }
+
         q_water.begin();
         water.draw(
             vp,
@@ -1329,6 +1341,8 @@ pub fn main(init: std.process.Init) !void {
             @floatFromInt(window.height),
             reflect_tex != 0,
             water_debug,
+            scene_tex,
+            water_refract,
         );
 
         q_water.end();

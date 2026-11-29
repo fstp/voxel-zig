@@ -84,3 +84,52 @@ pub fn mirroredViewProjection(view: Mat4, proj: Mat4, sea: f32) Mat4 {
     mirror.m[13] = 2.0 * sea; // ...and back up to the plane
     return proj.mul(view.mul(mirror));
 }
+
+/// A colour-only target holding a copy of the frame before the water is drawn. The water shader
+/// samples it with a wave-distorted UV, which is what turns "alpha blend over the bed" into real
+/// refraction: the bed bends with the surface instead of sitting still behind it.
+pub const CopyTarget = struct {
+    fbo: u32 = 0,
+    colour: u32 = 0,
+    w: i32 = 0,
+    h: i32 = 0,
+
+    pub fn deinit(self: *CopyTarget) void {
+        if (self.fbo != 0) gl.DeleteFramebuffers(1, @ptrCast(&self.fbo));
+        if (self.colour != 0) gl.DeleteTextures(1, @ptrCast(&self.colour));
+        self.* = .{};
+    }
+
+    pub fn ensure(self: *CopyTarget, w: i32, h: i32) void {
+        if (w == self.w and h == self.h and self.fbo != 0) return;
+        self.deinit();
+        self.w = @max(w, 1);
+        self.h = @max(h, 1);
+        gl.GenFramebuffers(1, @ptrCast(&self.fbo));
+        gl.BindFramebuffer(gl.FRAMEBUFFER, self.fbo);
+        gl.GenTextures(1, @ptrCast(&self.colour));
+        gl.BindTexture(gl.TEXTURE_2D, self.colour);
+        gl.TexImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, self.w, self.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.FramebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, self.colour, 0);
+        if (gl.CheckFramebufferStatus(gl.FRAMEBUFFER) != gl.FRAMEBUFFER_COMPLETE) {
+            std.debug.print("water: refraction target incomplete at {d}x{d}\n", .{ self.w, self.h });
+        }
+        gl.BindFramebuffer(gl.FRAMEBUFFER, 0);
+    }
+
+    /// Copy the default framebuffer down into the target. Cheap: one blit, no draw calls.
+    pub fn blitFromScreen(self: *CopyTarget, screen_w: i32, screen_h: i32) void {
+        gl.BindFramebuffer(gl.READ_FRAMEBUFFER, 0);
+        gl.BindFramebuffer(gl.DRAW_FRAMEBUFFER, self.fbo);
+        gl.BlitFramebuffer(0, 0, screen_w, screen_h, 0, 0, self.w, self.h, gl.COLOR_BUFFER_BIT, gl.LINEAR);
+        gl.BindFramebuffer(gl.FRAMEBUFFER, 0);
+    }
+
+    pub fn texture(self: *const CopyTarget) u32 {
+        return self.colour;
+    }
+};
