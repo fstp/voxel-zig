@@ -785,6 +785,14 @@ pub fn main(init: std.process.Init) !void {
         }
         std.debug.print("hero tree bands (override): {d:.1} / {d:.1} / {d:.1} m\n", .{ props.hero_tree_bands[0], props.hero_tree_bands[1], props.hero_tree_bands[2] });
     }
+    // Diagnostic: per-second line with the trees drawn per level and the triangles they submit, so
+    // a band sweep can be costed from one log instead of from the HUD and mental arithmetic.
+    if (init.environ_map.get("VOXEL_HERO_TREE_STATS")) |raw| {
+        props.hero_tree_stats = !(raw.len > 0 and raw[0] == '0');
+    }
+    if (init.environ_map.get("VOXEL_HERO_TREE_NEAR")) |raw| {
+        props.hero_tree_near = !(raw.len > 0 and raw[0] == '0');
+    }
     // ADR 0058 A/B: VOXEL_MOSS=0 draws the same stones with the layer removed. Without this the
     // only evidence for "the moss changed that pixel" is the shader source.
     if (init.environ_map.get("VOXEL_MOSS")) |raw| {
@@ -1851,6 +1859,7 @@ pub fn main(init: std.process.Init) !void {
                 player.fly_speed,
                 props.hero_level_switches,
             });
+            props.logHeroStats();
             frames = 0;
             worst_ns = 0;
             window_start = nowNsIo(io);

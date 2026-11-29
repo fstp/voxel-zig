@@ -829,6 +829,12 @@ pub const PropRenderer = struct {
     /// cutoff can be put in the middle of one frame (hero trees at 11 m next to procedural ones at
     /// 13 m) instead of relying on a walk-through to show the swap.
     hero_tree_distance: f32 = HERO_TREE_DISTANCE,
+    /// VOXEL_HERO_TREE_STATS=1 adds a per-second line with the trees actually drawn per level and
+    /// the triangles they imply, so a band change can be costed from the log instead of guessed.
+    hero_tree_stats: bool = false,
+    /// VOXEL_HERO_TREE_NEAR=1 prints the nearest few hero trees with coordinates after a selection,
+    /// which is how a test pose gets put next to a real trunk instead of being guessed.
+    hero_tree_near: bool = false,
     albedo_tex: u32 = 0,
     normal_tex: u32 = 0,
     /// Packed ARM map of the hero GLB on texture unit 8. Roughness in G; only sampled when
@@ -1252,6 +1258,27 @@ pub const PropRenderer = struct {
         }
     }
 
+    /// One line of the hero tier's real cost: trees drawn per level (after frustum and far culling,
+    /// a dissolving tree counts in both levels because it is drawn twice) and the triangles those
+    /// draws submit. Called from the per-second stat block when VOXEL_HERO_TREE_STATS is set.
+    pub fn logHeroStats(self: *PropRenderer) void {
+        if (!self.hero_tree_stats or !self.hero_tree_ready) return;
+        var counts: [HERO_TREE_LEVELS]usize = .{ 0, 0, 0, 0 };
+        var tris: usize = 0;
+        for (0..self.hero_tree_levels) |lvl| {
+            for (0..DITHER_STEPS) |step| counts[lvl] += self.hero_buckets.counts[lvl][step];
+            tris += counts[lvl] * (self.hero_tree[lvl].bark_tris + self.hero_tree[lvl].leaf_tris);
+        }
+        const drawn = counts[0] + counts[1] + counts[2] + counts[3];
+        std.debug.print("hero stats: {d:.2} M tris | {d} draws (L0 {d} L1 {d} L2 {d} L3 {d}) of {d} selected | bands {d:.0}/{d:.0}/{d:.0} m\n", .{
+            @as(f64, @floatFromInt(tris)) / 1e6,
+            drawn,
+            counts[0], counts[1], counts[2], counts[3],
+            self.hero_tree_count,
+            self.hero_tree_bands[0], self.hero_tree_bands[1], self.hero_tree_bands[2],
+        });
+    }
+
     /// True when this scatter index is currently drawn from the imported hero mesh, so the LOD
     /// partition and the shadow pass must skip it.
     fn isHeroTree(self: *const PropRenderer, index: usize) bool {
@@ -1310,6 +1337,15 @@ pub const PropRenderer = struct {
                 @sqrt(dist2[0]), @sqrt(dist2[n - 1]),
                 trees.len - n,
             });
+            if (self.hero_tree_near) {
+                const k_max = @min(n, 6);
+                std.debug.print("hero near:", .{});
+                for (0..k_max) |k| {
+                    const p = self.hero_tree_props[k].pos;
+                    std.debug.print(" ({d:.1},{d:.1},{d:.1}) {d:.1} m", .{ p[0], p[1], p[2], @sqrt(dist2[k]) });
+                }
+                std.debug.print("\n", .{});
+            }
         }
     }
 
