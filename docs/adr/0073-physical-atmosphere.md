@@ -53,15 +53,41 @@ Done since the first commit:
    the pale film over the bay.
 5. **The model is the default.** `VOXEL_ATMOS=0` returns to the ramp.
 
-## The aerial-perspective LUT is wired but off
+## The aerial-perspective LUT, and the bug it hid
 
-`VOXEL_AP=1` turns it on and it washes distant terrain to white: the same camera and sun with
-`VOXEL_AP=0` gives (82, 99, 75) on the near island where the LUT gives (103, 122, 133). The
-framebuffer is complete, the layer attachment is right, the camera inverse is not singular, and the
-medium is already scaled to 0.30 for that pass, so the fault is in the radiance the LUT accumulates,
-not the plumbing. Until it is found, surfaces use the ADR 0072 analytic path, which agrees with the
-physical sky closely enough that the two are hard to tell apart at these distances.
+It washed every distant surface to white, and the numbers said so before the eye did: the near
+island read (82, 99, 75) through the analytic path and (103, 122, 133) through the LUT.
 
-Recorded for the next pass: compare a single LUT texel against `SkyModel.radiance` evaluated over
-the same path length. The CPU mirror already exists and is the natural oracle.
+The ADR's next step was to compare one LUT texel against the CPU mirror over the same path length,
+and `VOXEL_AP_DEBUG=1` now does exactly that, once per run:
 
+```
+aerial check @ 705.6 m: gpu inscatter (0.0626,0.1163,0.2213) T 0.927 | cpu (0.0552,0.1150,0.2515)
+```
+
+Green agrees to 1%, red and blue to ~12% (24 march steps against 32, and the GPU reads the
+transmittance LUT at a slightly different radius). So the LUT was computing the right integral, and
+the fault had to be in what it was asked to compute.
+
+It was: `u_beta_scale` multiplied the **extinction** but not the **scattering**. The aerial pass
+therefore scattered the full medium through 30% of the air, which is three times too much in-scatter
+at every distance. Scaling both fixed it, and `aerial_density` came down to 0.10 for a clear day.
+
+This is the kind of bug a screenshot cannot localise and a single number can. The CPU mirror cost an
+afternoon and repaid it in one readback.
+
+## Also in this pass
+
+The below-horizon sky was `col * 0.80`, so a camera above the terrain saw a white wall where the
+world should be. It is `col * vec3(0.52, 0.58, 0.60)` now: distant sea and haze, clearly darker than
+the horizon, with a slight blue-green shift.
+
+## Where it stands now
+
+Default: physical sky, water reflecting the LUT, aerial-perspective LUT on surfaces, terrain lit by
+the model's own irradiance. `VOXEL_ATMOS=0` returns to the ramp, `VOXEL_AP=0` returns to the analytic
+aerial perspective, `VOXEL_AP_DEBUG=1` prints the LUT-vs-CPU check.
+
+Remaining polish, none of it structural: the multiple-scattering term is still an isotropic
+fraction rather than the paper's LUT, the cumulus read soft against the sharper sky, and the snow
+line meets the water in a hard edge on the islands.

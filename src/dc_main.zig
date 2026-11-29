@@ -262,12 +262,11 @@ pub fn main(init: std.process.Init) !void {
     // The physical atmosphere is the default now (ADR 0073). VOXEL_ATMOS=0 falls back to the
     // hand-authored ramp plus the analytic aerial perspective of ADR 0072.
     var use_atmos_lut = true;
-    // The aerial LUT is wired but NOT the default: its in-scatter washes distant terrain to white
-    // (the sky LUT and the analytic path are both fine), so surfaces use the analytic path from
-    // ADR 0072 until that is fixed. VOXEL_AP=1 turns the LUT on for that work.
-    var use_ap_lut = false;
+    // The aerial LUT is the default now; VOXEL_AP=0 falls back to the analytic aerial perspective
+    // from ADR 0072. VOXEL_AP_DEBUG prints the LUT against the CPU mirror once.
+    var use_ap_lut = true;
     if (init.environ_map.get("VOXEL_AP")) |raw| {
-        if (raw.len > 0 and raw[0] == '1') use_ap_lut = true;
+        if (raw.len > 0 and raw[0] == '0') use_ap_lut = false;
     }
     if (init.environ_map.get("VOXEL_ATMOS")) |raw| {
         if (raw.len > 0 and raw[0] == '0') use_atmos_lut = false;
@@ -315,6 +314,7 @@ pub fn main(init: std.process.Init) !void {
     var water_clock: f32 = 0;
     var inside_warned: bool = false;
     var vp_inv_warned: bool = false;
+    var ap_debug_done: bool = false;
     // Height-fog coefficients: a thin layer hugging the low ground, scale height 25 m, reaching
     // ~40 % at 200 m from the eye at terrain height. Density is a tuning constant, not a physical
     // atmosphere constant (ADR 0021).
@@ -1487,6 +1487,27 @@ pub fn main(init: std.process.Init) !void {
                 window.width,
                 window.height,
             );
+            // VOXEL_AP_DEBUG: the aerial LUT against the CPU mirror over the same path length. One
+            // readback, once, so a wrong LUT cannot hide behind a plausible-looking frame.
+            if (init.environ_map.get("VOXEL_AP_DEBUG") != null and !ap_debug_done) {
+                ap_debug_done = true;
+                const slice: i32 = 16;
+                const frac = (@as(f32, @floatFromInt(slice + 1)) / 32.0);
+                const dist = ap_far * frac * frac;
+                const fwd = player.forward();
+                const gpu = sky_model.readAerialTexel(slice);
+                const cpu = sky_model.radiancePath(
+                    .{ lighting.sun_dir.x, lighting.sun_dir.y, lighting.sun_dir.z },
+                    @max(camera.position.y, 0.0),
+                    .{ fwd.x, fwd.y, fwd.z },
+                    dist,
+                    sky_model.params.aerial_density,
+                );
+                std.debug.print("aerial check @ {d:.1} m: gpu inscatter ({d:.4},{d:.4},{d:.4}) T {d:.3} | cpu ({d:.4},{d:.4},{d:.4})\n", .{
+                    dist, gpu[0], gpu[1], gpu[2], gpu[3], cpu[0], cpu[1], cpu[2],
+                });
+            }
+
         }
         q_sky.begin();
         if (!bg_magenta) sky.draw(vp, camera.position, &sun, true, cloud_shift);

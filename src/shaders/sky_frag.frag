@@ -262,8 +262,11 @@ void main() {
     // from the gradient's own value at dir.y = 0 and darkens downward, so there is no step at the
     // seam; clouds and ranges are skipped, because nothing below the horizon can be behind them.
     if (dir.y < 0.0) {
-        float below = smoothstep(0.0, 0.60, -dir.y);
-        vec3 ground_haze = mix(col, col * 0.80, below);
+        // Distant ground/sea, not sky: it has to be clearly darker than the horizon or a high camera
+        // sees a white wall where the world should be (the first version used 0.80 and did exactly
+        // that). A slight blue-green shift reads as haze over water.
+        float below = smoothstep(0.0, 0.55, -dir.y);
+        vec3 ground_haze = mix(col, col * vec3(0.52, 0.58, 0.60), below);
         ground_haze = mix(ground_haze, fr.rgb, fr.a);
         ground_haze += u_sun_colour * pow(max(c, 0.0), 6.0) * 0.18;
         f_colour = vec4(ground_haze, 1.0);

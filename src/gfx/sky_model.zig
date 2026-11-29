@@ -46,7 +46,7 @@ pub const Params = struct {
     /// shadow side of the sky; 0 is pure single scattering, which reads too black at sunset.
     multi_scatter: f32 = 0.35,
     /// The aerial pass runs a thinner medium than the sky (see u_beta_scale).
-    aerial_density: f32 = 0.30,
+    aerial_density: f32 = 0.10,
 };
 
 /// Shared GLSL: the medium, the ray/sphere intersection, the phase functions, the transmittance LUT
@@ -127,8 +127,11 @@ const common_glsl =
     \\        tau += (u_beta_r * dens.x + vec3(u_beta_m_ext * dens.y)) * u_beta_scale * dt;
     \\        vec3 t_sun = transmittanceToSpace(r, dot(normalize(p), u_sun_dir));
     \\        vec3 energy = exp(-tau) * t_sun;
-    \\        rayleigh += u_beta_r * dens.x * energy * dt;
-    \\        mie += u_beta_m * dens.y * energy * dt;
+    \\        // The scale has to multiply the SCATTERING as well as the extinction. Scaling only the
+    \\        // extinction left the aerial pass scattering the full medium through 30% of the air,
+    \\        // which is why it washed every distant surface toward white.
+    \\        rayleigh += u_beta_r * dens.x * u_beta_scale * energy * dt;
+    \\        mie += u_beta_m * dens.y * u_beta_scale * energy * dt;
     \\    }
     \\    float mu = dot(rd, u_sun_dir);
     \\    vec3 single = (rayleigh * phaseRayleigh(mu) + mie * phaseMie(mu, u_mie_g)) * u_sun_intensity;
@@ -390,11 +393,18 @@ pub const SkyModel = struct {
 /// Radiance arriving from `dir`, in the same linear units the sky LUT stores. Tonemapped the same
 /// way the sky pass does when it leaves this function.
 pub fn radiance(self: *const SkyModel, sun_dir: [3]f32, altitude: f32, dir: [3]f32) [3]f32 {
+    return self.radiancePath(sun_dir, altitude, dir, 1e30, 1.0);
+}
+
+/// Same integral over at most `max_dist`, with the medium scaled by `beta_scale`. This is what the
+/// aerial pass computes per texel, so it is the oracle that pass is checked against.
+pub fn radiancePath(self: *const SkyModel, sun_dir: [3]f32, altitude: f32, dir: [3]f32, max_dist: f32, beta_scale: f32) [3]f32 {
     const p = self.params;
     const ro = [3]f32{ 0.0, p.rg + altitude, 0.0 };
     const t_top = raySphere(ro, dir, p.rt)[1];
     const ground = raySphere(ro, dir, p.rg)[0];
-    const t_max = @max(@min(t_top, if (ground > 0.0) ground else t_top), 0.0);
+    var t_max = @max(@min(t_top, if (ground > 0.0) ground else t_top), 0.0);
+    t_max = @min(t_max, max_dist);
 
     var tau_r: f32 = 0.0;
     var tau_m: f32 = 0.0;
@@ -410,8 +420,8 @@ pub fn radiance(self: *const SkyModel, sun_dir: [3]f32, altitude: f32, dir: [3]f
         const r = @max(len, p.rg + 0.001);
         const d = densityAt(p, r - p.rg);
         const ext_m = p.beta_m * p.mie_extinction_ratio;
-        tau_r += d[0] * dt;
-        tau_m += d[1] * dt;
+        tau_r += d[0] * dt * beta_scale;
+        tau_m += d[1] * dt * beta_scale;
         const mu_sun = (pos[0] * sun_dir[0] + pos[1] * sun_dir[1] + pos[2] * sun_dir[2]) / len;
         const t_sun = transmittanceToSpace(p, r, mu_sun);
         const view_ext: [3]f32 = .{
@@ -420,10 +430,10 @@ pub fn radiance(self: *const SkyModel, sun_dir: [3]f32, altitude: f32, dir: [3]f
             @exp(-(p.beta_r[2] * tau_r + ext_m * tau_m)),
         };
         const w = dt;
-        acc_r[0] += p.beta_r[0] * d[0] * view_ext[0] * t_sun[0] * w;
-        acc_r[1] += p.beta_r[1] * d[0] * view_ext[1] * t_sun[1] * w;
-        acc_r[2] += p.beta_r[2] * d[0] * view_ext[2] * t_sun[2] * w;
-        const mie_amt = p.beta_m * d[1] * w;
+        acc_r[0] += p.beta_r[0] * d[0] * beta_scale * view_ext[0] * t_sun[0] * w;
+        acc_r[1] += p.beta_r[1] * d[0] * beta_scale * view_ext[1] * t_sun[1] * w;
+        acc_r[2] += p.beta_r[2] * d[0] * beta_scale * view_ext[2] * t_sun[2] * w;
+        const mie_amt = p.beta_m * d[1] * beta_scale * w;
         acc_m[0] += mie_amt * view_ext[0] * t_sun[0];
         acc_m[1] += mie_amt * view_ext[1] * t_sun[1];
         acc_m[2] += mie_amt * view_ext[2] * t_sun[2];
@@ -514,6 +524,17 @@ pub fn radiance(self: *const SkyModel, sun_dir: [3]f32, altitude: f32, dir: [3]f
         // The caller's pass expects the full-screen viewport back: leaving 32x32 here drew the
         // next frame into a corner and read as missing geometry.
         gl.Viewport(0, 0, screen_w, screen_h);
+    }
+
+    /// Reads the centre texel of one aerial slice. Used by VOXEL_AP_DEBUG to check the GPU integral
+    /// against the CPU mirror over the same path length.
+    pub fn readAerialTexel(self: *SkyModel, slice: i32) [4]f32 {
+        gl.BindFramebuffer(gl.FRAMEBUFFER, self.aerial_fbo);
+        gl.FramebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, self.aerial_tex, 0, @intCast(slice));
+        var px: [4]f32 = .{ 0.0, 0.0, 0.0, 0.0 };
+        gl.ReadPixels(@divTrunc(AERIAL_W, 2), @divTrunc(AERIAL_H, 2), 1, 1, gl.RGBA, gl.FLOAT, &px);
+        gl.BindFramebuffer(gl.FRAMEBUFFER, 0);
+        return px;
     }
 
     pub fn deinit(self: *SkyModel) void {
