@@ -134,6 +134,11 @@ const fragment_src =
     \\uniform float u_reflect;
     \\uniform sampler2D u_scene;
     \\uniform float u_refract;
+    \\// View rotation. The reflection and refraction offsets are screen-space, so the surface normal
+    \\// has to be rotated into view space first. Adding a WORLD-space normal to a screen UV points the
+    \\// distortion along a fixed world axis, so it slid sideways every time the camera turned, which is
+    \\// what made the water look like it was tearing while moving (ADR 0074).
+    \\uniform mat4 u_view_rot;
     \\uniform float u_far_on;      // 0 = no far-water ripple (A/B for the banding)
     \\uniform float u_chop_on;     // 0 = no near chop (A/B for the banding)
     \\uniform float u_debug;
@@ -243,8 +248,24 @@ const fragment_src =
     \\    vec3 refl;
     \\    if (u_reflect > 0.5) {
     \\        vec2 uv = gl_FragCoord.xy / u_screen;
-    \\        uv += n.xz * (0.020 / (1.0 + cam_dist * 0.03));
-    \\        refl = texture(u_reflection, clamp(uv, vec2(0.001), vec2(0.999))).rgb;
+    \\        // The offset is screen-space, so the normal has to be in view space first. A WORLD-space
+    \\        // normal added to a screen UV pushes the distortion along a fixed world axis, so it swung
+    \\        // sideways every time the camera turned - the water looked like it was tearing as you
+    \\        // moved past it (ADR 0074).
+    \\        vec2 n_view = (u_view_rot * vec4(n, 0.0)).xy;
+    \\        uv += n_view * (0.020 / (1.0 + cam_dist * 0.03));
+    \\        // Outside the reflected view there is no pixel to read. Clamping to the edge smeared the
+    \\        // last column of the reflection across the whole surface, and that column is a different
+    \\        // piece of world every frame while the camera moves, so the smear crawled. Fall back to
+    \\        // the sky, which is what is behind the screen edge and is continuous with the reflection
+    \\        // inside it.
+    \\        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+    \\            vec3 r = reflect(-view, n);
+    \\            refl = u_sky_lut_on > 0.5 ? skyLutRadiance(r, u_sun_dir)
+    \\                                      : mix(u_horizon, u_zenith, pow(clamp(r.y, 0.0, 1.0), 0.45));
+    \\        } else {
+    \\            refl = texture(u_reflection, uv).rgb;
+    \\        }
     \\    } else {
     \\        vec3 r = reflect(-view, n);
     \\        if (u_sky_lut_on > 0.5) {
@@ -270,8 +291,13 @@ const fragment_src =
     \\        // Refraction: the bed is sampled from the frame as it was before the water pass, bent by
     \\        // the surface slope, and absorbed with depth. The water then composites opaquely, so the
     \\        // bed is not counted twice (once through the copy, once through blending).
-    \\        vec2 ruv = gl_FragCoord.xy / u_screen + n.xz * (0.050 * clamp(depth / 3.0, 0.0, 1.0));
-    \\        vec3 bed = pow(texture(u_scene, clamp(ruv, vec2(0.002), vec2(0.998))).rgb, vec3(2.2));
+    \\        vec2 n_view = (u_view_rot * vec4(n, 0.0)).xy;
+    \\        vec2 ruv = gl_FragCoord.xy / u_screen + n_view * (0.050 * clamp(depth / 3.0, 0.0, 1.0));
+    \\        // Same rule as the reflection: never smear the frame's edge column across the water.
+    \\        // Off screen there is no bed, so the water shows its own body colour there.
+    \\        vec3 bed = (ruv.x < 0.0 || ruv.x > 1.0 || ruv.y < 0.0 || ruv.y > 1.0)
+    \\            ? body
+    \\            : pow(texture(u_scene, ruv).rgb, vec3(2.2));
     \\        // Absorption is red-first, which is what turns a sandy bed turquoise rather than milky.
     \\        vec3 absorbed = bed * exp(-depth * vec3(1.60, 0.55, 0.40));
     \\        vec3 fill_water = body * (1.0 - exp(-depth * 1.20)) * 1.3;
@@ -495,6 +521,7 @@ pub const WaterRenderer = struct {
     pub fn draw(
         self: *WaterRenderer,
         view_projection: Mat4,
+        view: Mat4,
         eye: Vec3,
         sun_dir: Vec3,
         sun_colour: Vec3,
@@ -527,6 +554,7 @@ pub const WaterRenderer = struct {
         gl.Disable(gl.CULL_FACE);
         self.shader.use();
         self.shader.setMat4("u_view_proj", view_projection.m);
+        self.shader.setMat4("u_view_rot", view.m);
         self.shader.setFloat("u_min_x", min_x);
         self.shader.setFloat("u_min_z", min_z);
         self.shader.setFloat("u_size", size);
