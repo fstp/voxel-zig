@@ -32,34 +32,30 @@ are kept; the medium is compressed into the first few hundred metres (`Rg` 200 k
 stays flat over a 2 km view, `Hr` 300, `Hm` 110 blocks) with coefficients that give an Earth-like
 vertical optical depth. That is what makes the sky respond to the sun at this world's scale.
 
-## Where it stands
+## Where it stands (second pass)
 
-Working: the sky LUT renders a Rayleigh blue zenith, a Mie horizon and a sun glow that follows the
-sun; the aerial LUT gives distance haze on terrain, water, grass and props; 60.5 fps at 4K.
+Done since the first commit:
 
-Not good enough to be the default yet, and this is the honest list:
+1. **Terrain is lit by the model.** A CPU mirror of the same single-scattering integral (`SkyModel.radiance`)
+   evaluates the zenith and four horizon azimuths once per frame, and those colours drive
+   `lighting.ambient_sky`, `ambient_ground` and the sky SH (`sun.skyShFromColours`), so the ground is
+   lit by the sky that is actually drawn. No readback: a GPU sync to fetch 3 floats would cost more
+   than the integral.
+2. **The far ranges take their tint from the model's horizon colour** (`u_range_colour`) instead of
+   the ramp, so they no longer read grey against a white horizon.
+3. **The horizon is calmer**: Rayleigh 0.00013/0.00030/0.00072, Mie 0.00016 with g 0.72, scale
+   heights 300/110. It still saturates near the horizon, which is what a bright sky does, but it no
+   longer blows out the top of the frame.
 
-1. **The horizon band is too bright/white.** The grazing path is optically thick (tau ~5), so the
-   tonemap saturates. Earth has the same tau but a much brighter sun, so the relative contrast is
-   lower. Needs either lower Mie/Rayleigh density or an exposure that tracks the sun.
-2. **The far ranges are still tinted from the ramp** (`u_horizon`), not from the LUT, so they read
-   grey against a white horizon. They should sample the sky-view LUT.
-3. **Terrain lighting still uses the old ambient constants** (`sky_sh.c`), not irradiance from the
-   model. Until that changes the physical sky lights the background but not the ground, and the two
-   do not agree.
-4. **No multiple-scattering LUT.** The paper's fourth pass (a 32x32 ping-pong iteration) is
-   approximated by a constant fraction; it is the difference between a dark blue twilight and a
-   believable one.
+Still open, and the reason this is not the default:
 
-Kept as a switch rather than deleted: `VOXEL_ATMOS=1` enables the model, `0` (default) keeps the
-ADR 0072 ramp + analytic aerial perspective. `VOXEL_AP_FAR` sets the LUT's far distance.
+- **The water still reflects the ramp sky**, not the LUT. The sea is the brightest surface in the
+  frame and it is reflecting a sky that is no longer the one being drawn, so it reads too pale.
+  Fix is the same trick as the ranges: sample the sky-view LUT in `water_renderer`'s reflection
+  fallback.
+- **No multiple-scattering LUT.** The isotropic fraction scaled by path transmittance remains; it is
+  the difference between a believable twilight and a flat one.
+- Cloud shapes read soft and large against the sharper physical sky.
 
-## Bugs this cost
-
-- The LUT passes left the 32x32 viewport bound, so the next frame drew into a corner: the world
-  looked like it had lost its geometry.
-- Compositing the encoded in-scatter onto the display-space surface colour over-brightened small
-  values badly (0.03 linear is 0.2 after an encode), which washed everything to white. The
-  composite is linear now.
-- The multiple-scattering term was path-independent, so the aerial LUT added a constant glow to
-  every pixel, including at 10 m.
+Kept behind `VOXEL_ATMOS=1`; `0` (default) is the ADR 0072 ramp plus analytic aerial perspective.
+`VOXEL_AP_FAR` sets the LUT's far distance.

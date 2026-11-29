@@ -1389,8 +1389,34 @@ pub fn main(init: std.process.Init) !void {
             cloud_shift = Vec3.init(cloud_shift.x + dt_f * 0.06, 0, cloud_shift.z + dt_f * 0.015);
         }
         const ramp = sun.ramp();
-        const lighting = sun.lighting();
-        const sky_sh = sun.skySh();
+        var lighting = sun.lighting();
+        var sky_sh = sun.skySh();
+        if (use_atmos_lut) {
+            // Light the world with the sky that is actually drawn (ADR 0073). The CPU mirror of the
+            // atmosphere integral gives the zenith and horizon radiance; the SH is projected from
+            // those colours instead of the hand-authored ramp, so the terrain's ambient and the
+            // sky behind it cannot disagree.
+            const sun_dir_v = lighting.sun_dir;
+            const sky_up = Vec3.init(0.0, 1.0, 0.0);
+            const zen = sky_model.radiance(.{ sun_dir_v.x, sun_dir_v.y, sun_dir_v.z }, @max(camera.position.y, 0.0), .{ sky_up.x, sky_up.y, sky_up.z });
+            // Average four azimuths for the horizon: it is brighter toward the sun.
+            var hor = [3]f32{ 0.0, 0.0, 0.0 };
+            const az_dirs = [4][3]f32{ .{ 1, 0.06, 0 }, .{ -1, 0.06, 0 }, .{ 0, 0.06, 1 }, .{ 0, 0.06, -1 } };
+            for (az_dirs) |d| {
+                const c = sky_model.radiance(.{ sun_dir_v.x, sun_dir_v.y, sun_dir_v.z }, @max(camera.position.y, 0.0), d);
+                hor[0] += c[0] * 0.25;
+                hor[1] += c[1] * 0.25;
+                hor[2] += c[2] * 0.25;
+            }
+            const zen_v = Vec3.init(zen[0], zen[1], zen[2]);
+            const hor_v = Vec3.init(hor[0], hor[1], hor[2]);
+            // The model returns display-space radiance, which is brighter than the ramp's linear
+            // ambient; these fractions put the ground bounce where the ramp path had it.
+            lighting.ambient_sky = zen_v.scale(0.22).add(hor_v.scale(0.10));
+            lighting.ambient_ground = hor_v.scale(0.10);
+            sky_sh = sun_mod.skyShFromColours(zen_v, hor_v);
+            sky.range_colour = hor_v;
+        }
         // Water streams a bounded slice per frame while a patch is pending: the swap frame used to
         // submit the whole grid at once, which cost 4-5 ms of CPU wait (ADR 0057).
         water.uploadPatch();

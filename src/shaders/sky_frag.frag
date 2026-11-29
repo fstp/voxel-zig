@@ -18,6 +18,7 @@ uniform float u_time_clouds;   // seconds, the clock the high decks advect with
 uniform sampler2D u_sky_lut;   // physical sky-view LUT (ADR 0073)
 uniform float u_use_lut;       // 1 = sample the LUT instead of the ramp
 uniform float u_lut_scale;     // exposure applied to the LUT's HDR radiance
+uniform vec3 u_range_colour;   // horizon colour from the model, for the far ranges
 
 // Rebuild the LUT's own parameterisation from a direction: azimuth away from the sun on x,
 // zenith angle (sqrt-biased) on y. Must match skyViewDir() in sky_model.zig.
@@ -198,7 +199,7 @@ float ridgeHeight(float az, float seed, float freq) {
 // horizon band far brighter than the haze just below it and drew a hard line exactly where the
 // transition was supposed to be. Blending toward the colour with the coverage as alpha keeps the
 // ridge darker than the sky behind it, the way air works.
-vec4 farRange(vec3 dir, float sun_up) {
+vec4 farRange(vec3 dir, float sun_up, vec3 horizon_ref) {
     float az = atan(dir.z, dir.x);
     // Two layers at different distances; the nearer one taller and less hazy.
     float near_h = 0.012 + ridgeHeight(az, 1.7, 0.10);
@@ -208,9 +209,9 @@ vec4 farRange(vec3 dir, float sun_up) {
     float a_far = smoothstep(far_h, far_h - 0.0025, y_near);
     // Silhouettes in the haze: the base sits a little darker than the horizon, only the crest
     // catches light. Near-white caps drew a bright band across the sky in the first version.
-    vec3 near_col = mix(u_horizon * 0.74, u_horizon * 0.98 + vec3(0.03, 0.03, 0.04) * sun_up,
+    vec3 near_col = mix(horizon_ref * 0.74, horizon_ref * 0.98 + vec3(0.03, 0.03, 0.04) * sun_up,
                         smoothstep(near_h * 0.55, near_h, y_near));
-    vec3 far_col = mix(u_horizon * 0.86, u_horizon * 0.96, smoothstep(far_h * 0.6, far_h, y_near));
+    vec3 far_col = mix(horizon_ref * 0.86, horizon_ref * 0.96, smoothstep(far_h * 0.6, far_h, y_near));
     // Their bases continue below the horizon: a camera above the ranges sees that, and cutting
     // them off at dir.y = 0 is what left the straight line across the frame.
     float below_fade = 1.0 - smoothstep(-0.02, -0.10, y_near);
@@ -253,7 +254,8 @@ void main() {
 
     // Far ranges sit on the horizon behind everything: a few hundred metres out the patches end,
     // and a horizon that stops is what makes a world read as a diorama (ADR 0069).
-    vec4 fr = farRange(dir, clamp(c * 0.5 + 0.5, 0.0, 1.0));
+    vec3 horizon_ref = u_use_lut > 0.5 ? u_range_colour : u_horizon;
+    vec4 fr = farRange(dir, clamp(c * 0.5 + 0.5, 0.0, 1.0), horizon_ref);
 
     // Below the horizon: the air over an average ground, not sky. Without this the world sits in a
     // hole the moment the camera is high enough to see past the last patch (ADR 0072). It starts

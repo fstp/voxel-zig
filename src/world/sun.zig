@@ -181,6 +181,12 @@ const golden_angle: f32 = 2.399963229728653;
 /// are folded into the coefficients, so evaluating `Y_lm(n)` in the shader gives irradiance.
 fn skyShFromSun(self: Sun) Sh9 {
     const r = self.ramp();
+    return skyShFromColours(r.zenith, r.horizon);
+}
+
+/// The same projection, for any zenith/horizon pair. The physical atmosphere (ADR 0073) feeds its
+/// own colours through here, so the terrain is lit by the sky that is actually drawn.
+pub fn skyShFromColours(zenith: Vec3, horizon: Vec3) Sh9 {
     var out = Sh9{};
     const samples: usize = 128;
     const weight = 4.0 * std.math.pi / @as(f32, @floatFromInt(samples));
@@ -193,16 +199,16 @@ fn skyShFromSun(self: Sun) Sh9 {
         const h = @max(dir.y, 0.0);
         const t = std.math.pow(f32, h, 0.45);
         var col = Vec3.init(
-            r.horizon.x + (r.zenith.x - r.horizon.x) * t,
-            r.horizon.y + (r.zenith.y - r.horizon.y) * t,
-            r.horizon.z + (r.zenith.z - r.horizon.z) * t,
+            horizon.x + (zenith.x - horizon.x) * t,
+            horizon.y + (zenith.y - horizon.y) * t,
+            horizon.z + (zenith.z - horizon.z) * t,
         );
         // The same horizon haze the sky pass adds (ADR 0021), without the sun disc.
         const haze = @exp(-h * 7.0) * 0.30;
         col = Vec3.init(
-            col.x + (r.horizon.x * 1.06 - col.x) * haze,
-            col.y + (r.horizon.y * 1.06 - col.y) * haze,
-            col.z + (r.horizon.z * 1.06 - col.z) * haze,
+            col.x + (horizon.x * 1.06 - col.x) * haze,
+            col.y + (horizon.y * 1.06 - col.y) * haze,
+            col.z + (horizon.z * 1.06 - col.z) * haze,
         );
         const x = dir.x;
         const y = dir.y;

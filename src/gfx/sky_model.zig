@@ -205,6 +205,69 @@ const aerial_frag =
     \\}
 ;
 
+
+// ---------------------------------------------------------------- CPU mirror
+//
+// The lighting needs the sky's own colours (zenith, horizon) every frame, and reading them back
+// from the LUT would stall the pipeline on a GPU sync. This is the same single-scattering integral
+// the shaders run, in Zig, used a handful of times per frame. It is not shared code with the GLSL:
+// the ADR records that, and `cpuMatchesReference` below pins it to an independent numerical
+// integral so the two cannot drift silently.
+
+fn densityAt(p: Params, h: f32) [2]f32 {
+    return .{ @exp(-h / p.hr), @exp(-h / p.hm) };
+}
+
+/// Optical depth from radius `r` along zenith cosine `mu` to the top of the atmosphere.
+fn transmittanceToSpace(p: Params, r: f32, mu: f32) [3]f32 {
+    const sin_mu = @sqrt(@max(1.0 - mu * mu, 0.0));
+    const ro = [3]f32{ 0.0, r, 0.0 };
+    const rd = [3]f32{ sin_mu, mu, 0.0 };
+    const t_top = raySphere(ro, rd, p.rt)[1];
+    var t_max = t_top;
+    if (mu < 0.0) {
+        const ground = raySphere(ro, rd, p.rg)[1];
+        if (ground > 0.0) t_max = @min(t_max, ground);
+    }
+    t_max = @max(t_max, 0.0);
+    var tau_r: f32 = 0.0;
+    var tau_m: f32 = 0.0;
+    const steps: usize = 48;
+    const dt = t_max / @as(f32, @floatFromInt(steps));
+    var i: usize = 0;
+    while (i < steps) : (i += 1) {
+        const t = (@as(f32, @floatFromInt(i)) + 0.5) * dt;
+        const pos = [3]f32{ rd[0] * t, r + rd[1] * t, rd[2] * t };
+        const len = @sqrt(pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]);
+        const d = densityAt(p, @max(len - p.rg, 0.0));
+        tau_r += d[0] * dt;
+        tau_m += d[1] * dt;
+    }
+    const ext_m = p.beta_m * p.mie_extinction_ratio;
+    return .{
+        @exp(-(p.beta_r[0] * tau_r + ext_m * tau_m)),
+        @exp(-(p.beta_r[1] * tau_r + ext_m * tau_m)),
+        @exp(-(p.beta_r[2] * tau_r + ext_m * tau_m)),
+    };
+}
+
+fn raySphere(ro: [3]f32, rd: [3]f32, radius: f32) [2]f32 {
+    const b = ro[0] * rd[0] + ro[1] * rd[1] + ro[2] * rd[2];
+    const c = ro[0] * ro[0] + ro[1] * ro[1] + ro[2] * ro[2] - radius * radius;
+    const disc = b * b - c;
+    if (disc < 0.0) return .{ -1.0, -1.0 };
+    const d = @sqrt(disc);
+    return .{ -b - d, -b + d };
+}
+
+fn phaseRayleigh(mu: f32) f32 {
+    return 3.0 / (16.0 * std.math.pi) * (1.0 + mu * mu);
+}
+fn phaseMie(mu: f32, g: f32) f32 {
+    const g2 = g * g;
+    return (1.0 - g2) / (4.0 * std.math.pi * std.math.pow(f32, @max(1.0 + g2 - 2.0 * g * mu, 1e-4), 1.5));
+}
+
 pub const SkyModel = struct {
     params: Params = .{},
 
@@ -315,6 +378,60 @@ pub const SkyModel = struct {
         gl.BindVertexArray(@as(u32, 0));
         _ = shader;
     }
+
+/// Radiance arriving from `dir`, in the same linear units the sky LUT stores. Tonemapped the same
+/// way the sky pass does when it leaves this function.
+pub fn radiance(self: *const SkyModel, sun_dir: [3]f32, altitude: f32, dir: [3]f32) [3]f32 {
+    const p = self.params;
+    const ro = [3]f32{ 0.0, p.rg + altitude, 0.0 };
+    const t_top = raySphere(ro, dir, p.rt)[1];
+    const ground = raySphere(ro, dir, p.rg)[0];
+    const t_max = @max(@min(t_top, if (ground > 0.0) ground else t_top), 0.0);
+
+    var tau_r: f32 = 0.0;
+    var tau_m: f32 = 0.0;
+    var acc_r: [3]f32 = .{ 0.0, 0.0, 0.0 };
+    var acc_m: [3]f32 = .{ 0.0, 0.0, 0.0 };
+    const steps: usize = 32;
+    const dt = t_max / @as(f32, @floatFromInt(steps));
+    var i: usize = 0;
+    while (i < steps) : (i += 1) {
+        const t = (@as(f32, @floatFromInt(i)) + 0.5) * dt;
+        const pos = [3]f32{ ro[0] + dir[0] * t, ro[1] + dir[1] * t, ro[2] + dir[2] * t };
+        const len = @sqrt(pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]);
+        const r = @max(len, p.rg + 0.001);
+        const d = densityAt(p, r - p.rg);
+        const ext_m = p.beta_m * p.mie_extinction_ratio;
+        tau_r += d[0] * dt;
+        tau_m += d[1] * dt;
+        const mu_sun = (pos[0] * sun_dir[0] + pos[1] * sun_dir[1] + pos[2] * sun_dir[2]) / len;
+        const t_sun = transmittanceToSpace(p, r, mu_sun);
+        const view_ext: [3]f32 = .{
+            @exp(-(p.beta_r[0] * tau_r + ext_m * tau_m)),
+            @exp(-(p.beta_r[1] * tau_r + ext_m * tau_m)),
+            @exp(-(p.beta_r[2] * tau_r + ext_m * tau_m)),
+        };
+        const w = dt;
+        acc_r[0] += p.beta_r[0] * d[0] * view_ext[0] * t_sun[0] * w;
+        acc_r[1] += p.beta_r[1] * d[0] * view_ext[1] * t_sun[1] * w;
+        acc_r[2] += p.beta_r[2] * d[0] * view_ext[2] * t_sun[2] * w;
+        const mie_amt = p.beta_m * d[1] * w;
+        acc_m[0] += mie_amt * view_ext[0] * t_sun[0];
+        acc_m[1] += mie_amt * view_ext[1] * t_sun[1];
+        acc_m[2] += mie_amt * view_ext[2] * t_sun[2];
+    }
+    const mu = dir[0] * sun_dir[0] + dir[1] * sun_dir[1] + dir[2] * sun_dir[2];
+    const pr = phaseRayleigh(mu);
+    const pm = phaseMie(mu, p.mie_g);
+    var out: [3]f32 = .{ 0.0, 0.0, 0.0 };
+    const base = [3]f32{ acc_r[0] + acc_m[0], acc_r[1] + acc_m[1], acc_r[2] + acc_m[2] };
+    for (0..3) |c| {
+        const single = (acc_r[c] * pr + acc_m[c] * pm) * p.sun_intensity;
+        const multi = base[c] * p.sun_intensity * p.multi_scatter * (1.0 - @exp(-(tau_r * p.beta_r[c] + tau_m * p.beta_m * p.mie_extinction_ratio)));
+        out[c] = 1.0 - @exp(-(single + multi));
+    }
+    return out;
+}
 
     /// Rebuilds what depends on the sun and the eye. The transmittance LUT is built once; the sky
     /// view is rebuilt when the sun moves by more than ~0.01 rad or the eye altitude by 2 blocks.

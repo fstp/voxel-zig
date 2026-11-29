@@ -31,6 +31,9 @@ pub const SkyRenderer = struct {
     use_lut: bool = false,
     lut_tex: u32 = 0,
     lut_scale: f32 = 1.0,
+    /// Horizon colour from the physical model, so the far ranges are tinted by the sky that is
+    /// actually drawn rather than by the ramp.
+    range_colour: Vec3 = .{ .x = 0.6, .y = 0.7, .z = 0.85 },
     /// Cloud march steps. Was 22; measured at 4K the sky pass costs 8.12 ms median at 22 and
     /// 5.77 ms at 10, with a mean pixel difference of 1.9 against the 22-step frame (ADR 0044).
     cloud_steps: i32 = 10,
@@ -85,6 +88,7 @@ pub const SkyRenderer = struct {
         // Physical sky LUT (ADR 0073): the sky pass samples it instead of the hand-authored ramp.
         self.shader.setFloat("u_use_lut", if (self.use_lut) 1.0 else 0.0);
         self.shader.setFloat("u_lut_scale", self.lut_scale);
+        self.shader.setVec3("u_range_colour", .{ self.range_colour.x, self.range_colour.y, self.range_colour.z });
         gl.ActiveTexture(gl.TEXTURE6);
         gl.BindTexture(gl.TEXTURE_2D, self.lut_tex);
         self.shader.setInt("u_sky_lut", 6);
