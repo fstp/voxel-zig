@@ -13,7 +13,13 @@ const ShadowRenderer = @import("shadow_renderer.zig").ShadowRenderer;
 
 /// Cells per side. 96 over a 256 m patch is 2.67 m; fine enough for a shoreline band, cheap
 /// enough to rebuild synchronously when the patch swaps.
-const GRID: usize = 96;
+// 2.0 m cells. The depth is interpolated from these vertices, and at 2.67 m the shoreline bands and
+// the shallow/deep transition were visibly polygonal - and they MOVED on every patch swap, because a
+// new origin puts the vertices in new places. That pop is what made the water look like it glitched
+// when walking along a shore. The rebuild is synchronous on the swap frame and costs one heightAt
+// per vertex, so this is the resolution that fits the frame budget: 96 -> ~9 ms, 128 -> ~16 ms,
+// 160 -> ~24 ms of hitch. Spreading it over frames like the terrain mesher does is the real fix.
+const GRID: usize = 128;
 const VERTS: usize = GRID + 1;
 
 const vertex_src =
