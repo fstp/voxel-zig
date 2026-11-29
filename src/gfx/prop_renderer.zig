@@ -422,6 +422,11 @@ const fragment_src: [:0]const u8 =
     \\uniform float u_moss_on;
     \\uniform float u_alpha_test;
     \\uniform float u_alpha_cut;
+    \\uniform float u_dither;
+    \\// LOD cross-fade (task 15.7): a tree drawn with u_dither < 1 keeps that fraction of
+    \\// its pixels, so the finer and coarser level can be drawn with complementary coverage
+    \\// and neither has to blend.
+    \\float ditherHash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
     \\// Moss layer (ADR 0058). Triplanar because rock UVs are either absent (procedural) or a
     \\// Atlas wrap from the GLB; world-space projection keeps the moss from stretching or swimming
     \\// as the player moves.
@@ -569,6 +574,7 @@ const fragment_src: [:0]const u8 =
     \\    return u_sun_colour * (spec * u_spec_strength * shadow);
     \\}
     \\void main() {
+    \\    if (u_dither < 0.999 && ditherHash(gl_FragCoord.xy) > u_dither) discard;
     \\    if (u_alpha_test > 0.5 && texture(u_albedo_tex, v_uv).a < u_alpha_cut) discard;
     \\    vec3 n = normalize(v_nrm);
     \\    if (!gl_FrontFacing) n = -n;
@@ -643,8 +649,11 @@ const depth_fragment_src: [:0]const u8 =
     \\uniform sampler2D u_albedo_tex;
     \\uniform float u_alpha_test;
     \\uniform float u_alpha_cut;
+    \\uniform float u_dither;
+    \\float ditherHash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
     \\void main() {
     \\    // Leaf cards must cut out in the shadow pass too, or every hero tree casts a solid slab.
+    \\    if (u_dither < 0.999 && ditherHash(gl_FragCoord.xy) > u_dither) discard;
     \\    if (u_alpha_test > 0.5 && texture(u_albedo_tex, v_uv).a < u_alpha_cut) discard;
     \\}
 ;
@@ -686,6 +695,19 @@ const MAX_PER_LOD: usize = 256;
 const MAX_TREE_STATE: usize = 512;
 const MAX_AGGREGATES: usize = 64;
 const MAX_AGG_TREES: usize = 32;
+
+/// Hero tree LOD chain (task 15.7). Three levels is what the generator produces: full, mid, low.
+pub const HERO_TREE_LEVELS: usize = 3;
+/// Dither quantisation steps for the cross-fade. More steps is a smoother dissolve; each step that
+/// has a tree in it costs one draw call per mesh, and only ~20 trees are ever in the tier.
+pub const DITHER_STEPS: usize = 8;
+
+pub const HeroTreeLevel = struct {
+    bark: Mesh = .{},
+    leaf: Mesh = .{},
+    bark_tris: usize = 0,
+    leaf_tris: usize = 0,
+};
 
 /// Triangle counts of `buildTree` at the three LOD settings in `init`, and of the mesh the
 /// far-field aggregate merges. The import replaces a tier only when it is at or under that
@@ -791,21 +813,25 @@ pub const PropRenderer = struct {
     hero_rock_count: usize = 0,
     hero_sel_valid: bool = false,
     hero_sel_eye: Vec3 = Vec3.init(0, 0, 0),
-    /// Hero trees (task 15.6): bark and leaf cards are two meshes out of one Modular Tree scene,
-    /// drawn with one instance buffer because they share origin, scale and pivot. The leaf atlas is
-    /// sampled with u_alpha_test, so leaves cut out instead of drawing as quads.
-    hero_tree_bark: Mesh = .{},
-    hero_tree_leaf: Mesh = .{},
+    /// Hero trees (task 15.6/15.7): up to three levels generated from the same Modular Tree seed,
+    /// each a bark mesh plus its leaf cards. Level 0 is the committed 59k-triangle spruce; L1/L2 cut
+    /// branch density and leaf count, and the bands cross-fade them with a dithered dissolve.
+    hero_tree: [HERO_TREE_LEVELS]HeroTreeLevel = .{ .{}, .{}, .{} },
+    hero_tree_levels: usize = 0,
+    /// Metres at which each level ends. Set from the level count when the last level loads.
+    hero_tree_bands: [HERO_TREE_LEVELS]f32 = .{ HERO_TREE_DISTANCE, HERO_TREE_DISTANCE, HERO_TREE_DISTANCE },
+    /// Half-width of the dissolve window either side of a band boundary.
+    hero_tree_fade: f32 = 2.0,
     hero_tree_leaf_tex: u32 = 0,
     hero_tree_leaf_size: [2]u32 = .{ 0, 0 },
-    hero_tree_instances: u32 = 0,
+    hero_tree_instances: [HERO_TREE_LEVELS]u32 = .{ 0, 0, 0 },
     hero_tree_ready: bool = false,
     hero_tree_count: usize = 0,
     hero_tree_idx: [HERO_TREES]usize = undefined,
+    hero_tree_props: [HERO_TREES]Prop = undefined,
+    hero_tree_dist: [HERO_TREES]f32 = undefined,
     hero_tree_sel_valid: bool = false,
     hero_tree_sel_eye: Vec3 = Vec3.init(0, 0, 0),
-    hero_tree_bark_tris: usize = 0,
-    hero_tree_leaf_tris: usize = 0,
     /// Metres. `HERO_TREE_DISTANCE` unless VOXEL_HERO_TREE_DISTANCE moves it, which is how the
     /// cutoff can be put in the middle of one frame (hero trees at 11 m next to procedural ones at
     /// 13 m) instead of relying on a walk-through to show the swap.
@@ -972,9 +998,13 @@ pub const PropRenderer = struct {
         self.clearAggregates();
         if (self.hero_mesh.vao != 0) destroyMesh(&self.hero_mesh);
         if (self.hero_instances != 0) gl.DeleteBuffers(1, @ptrCast(&self.hero_instances));
-        if (self.hero_tree_bark.vao != 0) destroyMesh(&self.hero_tree_bark);
-        if (self.hero_tree_leaf.vao != 0) destroyMesh(&self.hero_tree_leaf);
-        if (self.hero_tree_instances != 0) gl.DeleteBuffers(1, @ptrCast(&self.hero_tree_instances));
+        for (&self.hero_tree) |*lvl| {
+            if (lvl.bark.vao != 0) destroyMesh(&lvl.bark);
+            if (lvl.leaf.vao != 0) destroyMesh(&lvl.leaf);
+        }
+        for (&self.hero_tree_instances) |*buf| {
+            if (buf.* != 0) gl.DeleteBuffers(1, @ptrCast(buf));
+        }
         if (self.hero_tree_leaf_tex != 0) gl.DeleteTextures(1, @ptrCast(&self.hero_tree_leaf_tex));
         if (self.albedo_tex != 0) gl.DeleteTextures(1, @ptrCast(&self.albedo_tex));
         if (self.normal_tex != 0) gl.DeleteTextures(1, @ptrCast(&self.normal_tex));
@@ -1213,14 +1243,16 @@ pub const PropRenderer = struct {
     /// to read at 5-30 m and the procedural trees next to it are flat-coloured too. Leaves carry
     /// their own RGBA atlas on unit 3 and are drawn with `u_alpha_test`, which is what makes a card
     /// read as foliage rather than a quad. Returns bark + leaf triangles.
-    pub fn loadHeroTreeGlb(
+    pub fn loadHeroTreeLevel(
         self: *PropRenderer,
         alloc: std.mem.Allocator,
         io: std.Io,
+        level: usize,
         bark_path: []const u8,
         leaf_path: []const u8,
         target_height: f32,
     ) !usize {
+        if (level >= HERO_TREE_LEVELS) return error.TooManyLevels;
         var bark_glb = try glb.loadFile(alloc, io, bark_path, 2.2);
         defer bark_glb.deinit(alloc);
         if (bark_glb.verts.items.len == 0) return error.EmptyGlb;
@@ -1277,33 +1309,64 @@ pub const PropRenderer = struct {
         }
         try leaf_md.idx.appendSlice(alloc, leaf_glb.idx.items);
 
-        if (self.hero_tree_instances == 0) gl.GenBuffers(1, @ptrCast(&self.hero_tree_instances));
-        if (self.hero_tree_bark.vao != 0) destroyMesh(&self.hero_tree_bark);
-        if (self.hero_tree_leaf.vao != 0) destroyMesh(&self.hero_tree_leaf);
-        self.hero_tree_bark = try uploadMesh(alloc, &bark_md, self.hero_tree_instances);
-        self.hero_tree_leaf = try uploadMesh(alloc, &leaf_md, self.hero_tree_instances);
+        if (self.hero_tree_instances[level] == 0) gl.GenBuffers(1, @ptrCast(&self.hero_tree_instances[level]));
+        if (self.hero_tree[level].bark.vao != 0) destroyMesh(&self.hero_tree[level].bark);
+        if (self.hero_tree[level].leaf.vao != 0) destroyMesh(&self.hero_tree[level].leaf);
+        self.hero_tree[level].bark = try uploadMesh(alloc, &bark_md, self.hero_tree_instances[level]);
+        self.hero_tree[level].leaf = try uploadMesh(alloc, &leaf_md, self.hero_tree_instances[level]);
 
         stb.stbi_set_flip_vertically_on_load(0);
-        if (leaf_glb.albedo) |img| {
-            self.hero_tree_leaf_tex = try uploadEncodedTexture(img.bytes, gl.SRGB8_ALPHA8, &self.hero_tree_leaf_size);
+        // One atlas for the whole chain: every level embeds the same image, so the first level that
+        // has one wins and the rest reuse it.
+        if (self.hero_tree_leaf_tex == 0) {
+            if (leaf_glb.albedo) |img| {
+                self.hero_tree_leaf_tex = try uploadEncodedTexture(img.bytes, gl.SRGB8_ALPHA8, &self.hero_tree_leaf_size);
+            }
         }
         gl.BindTexture(gl.TEXTURE_2D, 0);
-        self.hero_tree_bark_tris = bark_md.idx.items.len / 3;
-        self.hero_tree_leaf_tris = leaf_md.idx.items.len / 3;
+        self.hero_tree[level].bark_tris = bark_md.idx.items.len / 3;
+        self.hero_tree[level].leaf_tris = leaf_md.idx.items.len / 3;
+        self.hero_tree_levels = @max(self.hero_tree_levels, level + 1);
         self.hero_tree_ready = true;
         self.hero_tree_sel_valid = false;
         std.debug.print(
-            "hero trees: {s} + {s}: {d} bark tris, {d} leaf tris, {d:.2} m tall (scale {d:.3}), leaf atlas {s} {d}x{d}, sway above {d:.2} m\n",
+            "hero trees L{d}: {s} + {s}: {d} bark tris, {d} leaf tris, {d:.2} m tall (scale {d:.3}), sway above {d:.2} m\n",
             .{
-                bark_path, leaf_path,
-                self.hero_tree_bark_tris, self.hero_tree_leaf_tris,
-                target_height, scale,
-                if (self.hero_tree_leaf_tex != 0) "yes" else "no",
-                self.hero_tree_leaf_size[0], self.hero_tree_leaf_size[1],
-                pivot_y,
+                level, bark_path, leaf_path,
+                self.hero_tree[level].bark_tris, self.hero_tree[level].leaf_tris,
+                target_height, scale, pivot_y,
             },
         );
-        return self.hero_tree_bark_tris + self.hero_tree_leaf_tris;
+        return self.hero_tree[level].bark_tris + self.hero_tree[level].leaf_tris;
+    }
+
+    /// Bands for the levels that actually loaded. One level keeps the old single-cutoff behaviour,
+    /// two split at 16 m, three at 14 m / 24 m; a tree past the last band is procedural.
+    pub fn updateHeroTreeBands(self: *PropRenderer) void {
+        switch (self.hero_tree_levels) {
+            0 => {},
+            1 => {
+                self.hero_tree_bands[0] = self.hero_tree_distance;
+            },
+            2 => {
+                self.hero_tree_bands[0] = @min(16.0, self.hero_tree_distance);
+                self.hero_tree_bands[1] = self.hero_tree_distance;
+            },
+            else => {
+                self.hero_tree_bands[0] = @min(14.0, self.hero_tree_distance);
+                self.hero_tree_bands[1] = @min(24.0, self.hero_tree_distance);
+                self.hero_tree_bands[2] = self.hero_tree_distance;
+            },
+        }
+        if (self.hero_tree_levels > 0) {
+            std.debug.print("hero tree bands: {d} level(s), L0 < {d:.0} m, L1 < {d:.0} m, L2 < {d:.0} m, fade +/-{d:.1} m\n", .{
+                self.hero_tree_levels,
+                self.hero_tree_bands[0],
+                self.hero_tree_bands[1],
+                self.hero_tree_bands[2],
+                self.hero_tree_fade,
+            });
+        }
     }
 
     /// True when this scatter index is currently drawn from the imported hero mesh, so the LOD
@@ -1346,20 +1409,16 @@ pub const PropRenderer = struct {
             if (n < HERO_TREES) n += 1;
         }
 
-        var instances: [HERO_TREES]Prop = undefined;
         for (chosen[0..n], 0..) |ti, k| {
             const t = trees[ti];
             // Same scale and yaw the scatter gave the procedural tree, or the hero would change
             // size as it crossed the cutoff (the rock tier's lesson, ADR 0058). tint 0.4444 is the
             // vertex shader's neutral (0.80 + 0.45 * tint == 1.0).
-            instances[k] = .{ .pos = t.pos, .yaw = t.yaw, .scale = t.scale, .tint = 0.4444 };
+            self.hero_tree_props[k] = .{ .pos = t.pos, .yaw = t.yaw, .scale = t.scale, .tint = 0.4444 };
             self.hero_tree_idx[k] = ti;
+            self.hero_tree_dist[k] = @sqrt(dist2[k]);
         }
         self.hero_tree_count = n;
-        if (n > 0) {
-            gl.BindBuffer(gl.ARRAY_BUFFER, self.hero_tree_instances);
-            gl.BufferData(gl.ARRAY_BUFFER, @intCast(n * @sizeOf(Prop)), &instances, gl.STATIC_DRAW);
-        }
         self.hero_tree_sel_eye = eye;
         self.hero_tree_sel_valid = true;
         if (n > 0) {
@@ -1371,31 +1430,105 @@ pub const PropRenderer = struct {
         }
     }
 
-    /// Draws the hero tier with the prop shader `begin()` already bound: bark through the palette,
-    /// leaves through their atlas with the alpha test on. Leaves draw after bark so their depth test
-    /// rejects anything already hidden, and their transparent pixels never reach the depth buffer.
-    fn drawHeroTrees(self: *PropRenderer) void {
-        if (!self.hero_tree_ready or self.hero_tree_count == 0) return;
-        gl.BindBuffer(gl.ARRAY_BUFFER, self.hero_tree_instances);
-        gl.BindVertexArray(self.hero_tree_bark.vao);
-        gl.DrawElementsInstanced(gl.TRIANGLES, @intCast(self.hero_tree_bark.index_count), gl.UNSIGNED_INT, 0, @intCast(self.hero_tree_count));
-        if (self.hero_tree_leaf_tex == 0) return;
-        self.shader.setInt("u_albedo_tex", 3);
-        gl.ActiveTexture(gl.TEXTURE3);
-        gl.BindTexture(gl.TEXTURE_2D, self.hero_tree_leaf_tex);
-        self.shader.setFloat("u_albedo_on", 1.0);
-        self.shader.setFloat("u_alpha_test", 1.0);
-        self.shader.setFloat("u_alpha_cut", 0.5);
-        gl.BindVertexArray(self.hero_tree_leaf.vao);
-        gl.DrawElementsInstanced(gl.TRIANGLES, @intCast(self.hero_tree_leaf.index_count), gl.UNSIGNED_INT, 0, @intCast(self.hero_tree_count));
-        self.shader.setFloat("u_albedo_on", 0.0);
-        self.shader.setFloat("u_alpha_test", 0.0);
+    /// Where a tree at `d` metres sits in the chain, and how far through a dissolve it is. `u` 0
+    /// means "all finer level", 1 means "all coarser level". The window straddles the boundary, so a
+    /// tree at exactly `bands[i]` draws both levels at 50 % coverage.
+    const HeroFade = struct { fine: usize, coarse: usize, u: f32 };
+
+    fn heroFadeFor(self: *const PropRenderer, d: f32) HeroFade {
+        var level: usize = 0;
+        while (level + 1 < self.hero_tree_levels and d >= self.hero_tree_bands[level]) : (level += 1) {}
+        const w = self.hero_tree_fade;
+        if (level + 1 < self.hero_tree_levels and d > self.hero_tree_bands[level] - w) {
+            const b = self.hero_tree_bands[level];
+            const u = 0.5 * (d - (b - w)) / w;
+            return .{ .fine = level, .coarse = level + 1, .u = std.math.clamp(u, 0.0, 0.5) };
+        }
+        if (level > 0 and d < self.hero_tree_bands[level - 1] + w) {
+            const b = self.hero_tree_bands[level - 1];
+            const u = 0.5 + 0.5 * (d - b) / w;
+            return .{ .fine = level - 1, .coarse = level, .u = std.math.clamp(u, 0.5, 1.0) };
+        }
+        return .{ .fine = level, .coarse = level, .u = 0.0 };
     }
 
-    /// Shadow pass for the hero tier. The depth fragment shader runs the same alpha test, so the
-    /// cards cast a canopy shadow instead of a solid slab from each card.
+    /// Selected hero trees bucketed by (level, dither step). A tree inside a dissolve window
+    /// contributes to two levels with complementary coverage, so one level's pixels replace the
+    /// other's instead of both drawing over each other.
+    const HeroBuckets = struct {
+        props: [HERO_TREE_LEVELS][DITHER_STEPS][HERO_TREES]Prop = undefined,
+        counts: [HERO_TREE_LEVELS][DITHER_STEPS]usize = std.mem.zeroes([HERO_TREE_LEVELS][DITHER_STEPS]usize),
+
+        fn add(self: *HeroBuckets, level: usize, dither: f32, p: Prop) void {
+            const scaled = dither * @as(f32, DITHER_STEPS);
+            const step = std.math.clamp(@as(usize, @intFromFloat(scaled)), 0, DITHER_STEPS - 1);
+            const n = self.counts[level][step];
+            if (n >= HERO_TREES) return;
+            self.props[level][step][n] = p;
+            self.counts[level][step] = n + 1;
+        }
+    };
+
+    fn fillHeroBuckets(self: *const PropRenderer, buckets: *HeroBuckets) void {
+        for (0..self.hero_tree_count) |k| {
+            const p = self.hero_tree_props[k];
+            const f = self.heroFadeFor(self.hero_tree_dist[k]);
+            if (f.u <= 0.0) {
+                buckets.add(f.fine, 1.0, p);
+            } else {
+                buckets.add(f.fine, 1.0 - f.u, p);
+                buckets.add(f.coarse, f.u, p);
+            }
+        }
+    }
+
+    /// Draws the hero tier with the prop shader `begin()` already bound. Bark goes through the
+    /// palette; leaves sample the atlas with the alpha test on. Each (level, dither step) bucket is
+    /// one instanced draw, and the dither makes the boundary a dissolve rather than a switch.
+    fn drawHeroTrees(self: *PropRenderer) void {
+        if (!self.hero_tree_ready or self.hero_tree_count == 0) return;
+        var buckets = HeroBuckets{};
+        self.fillHeroBuckets(&buckets);
+        const leaf_ready = self.hero_tree_leaf_tex != 0;
+        if (leaf_ready) {
+            self.shader.setInt("u_albedo_tex", 3);
+            gl.ActiveTexture(gl.TEXTURE3);
+            gl.BindTexture(gl.TEXTURE_2D, self.hero_tree_leaf_tex);
+        }
+        for (0..self.hero_tree_levels) |lvl| {
+            const meshes = &self.hero_tree[lvl];
+            if (meshes.bark.vao == 0) continue;
+            for (0..DITHER_STEPS) |step| {
+                const n = buckets.counts[lvl][step];
+                if (n == 0) continue;
+                const dither = @as(f32, @floatFromInt(step + 1)) / @as(f32, DITHER_STEPS);
+                gl.BindBuffer(gl.ARRAY_BUFFER, self.hero_tree_instances[lvl]);
+                gl.BufferData(gl.ARRAY_BUFFER, @intCast(n * @sizeOf(Prop)), &buckets.props[lvl][step], gl.STATIC_DRAW);
+                self.shader.setFloat("u_dither", dither);
+                self.shader.setFloat("u_albedo_on", 0.0);
+                gl.BindVertexArray(meshes.bark.vao);
+                gl.DrawElementsInstanced(gl.TRIANGLES, @intCast(meshes.bark.index_count), gl.UNSIGNED_INT, 0, @intCast(n));
+                if (leaf_ready and meshes.leaf.vao != 0) {
+                    self.shader.setFloat("u_albedo_on", 1.0);
+                    self.shader.setFloat("u_alpha_test", 1.0);
+                    self.shader.setFloat("u_alpha_cut", 0.5);
+                    gl.BindVertexArray(meshes.leaf.vao);
+                    gl.DrawElementsInstanced(gl.TRIANGLES, @intCast(meshes.leaf.index_count), gl.UNSIGNED_INT, 0, @intCast(n));
+                    self.shader.setFloat("u_albedo_on", 0.0);
+                    self.shader.setFloat("u_alpha_test", 0.0);
+                }
+            }
+        }
+        self.shader.setFloat("u_dither", 1.0);
+    }
+
+    /// Shadow pass for the hero tier, same buckets and the same dissolve. The depth fragment shader
+    /// runs the alpha test and the dither discard, so the cards cast a canopy shadow and a fading
+    /// tree does not cast a solid one.
     fn drawHeroTreesDepth(self: *PropRenderer, view_projection: Mat4, time: f32, eye: Vec3) void {
         if (!self.hero_tree_ready or self.hero_tree_count == 0) return;
+        var buckets = HeroBuckets{};
+        self.fillHeroBuckets(&buckets);
         self.depth_shader.use();
         self.depth_shader.setMat4("u_view_proj", view_projection.m);
         self.depth_shader.setFloat("u_time", time);
@@ -1406,18 +1539,35 @@ pub const PropRenderer = struct {
         gl.DepthMask(gl.TRUE);
         gl.Disable(gl.BLEND);
         gl.Disable(gl.CULL_FACE);
-        gl.BindBuffer(gl.ARRAY_BUFFER, self.hero_tree_instances);
-        gl.BindVertexArray(self.hero_tree_bark.vao);
-        gl.DrawElementsInstanced(gl.TRIANGLES, @intCast(self.hero_tree_bark.index_count), gl.UNSIGNED_INT, 0, @intCast(self.hero_tree_count));
-        if (self.hero_tree_leaf_tex == 0) return;
-        self.depth_shader.setInt("u_albedo_tex", 3);
-        gl.ActiveTexture(gl.TEXTURE3);
-        gl.BindTexture(gl.TEXTURE_2D, self.hero_tree_leaf_tex);
-        self.depth_shader.setFloat("u_alpha_test", 1.0);
-        self.depth_shader.setFloat("u_alpha_cut", 0.5);
-        gl.BindVertexArray(self.hero_tree_leaf.vao);
-        gl.DrawElementsInstanced(gl.TRIANGLES, @intCast(self.hero_tree_leaf.index_count), gl.UNSIGNED_INT, 0, @intCast(self.hero_tree_count));
-        self.depth_shader.setFloat("u_alpha_test", 0.0);
+        const leaf_ready = self.hero_tree_leaf_tex != 0;
+        if (leaf_ready) {
+            self.depth_shader.setInt("u_albedo_tex", 3);
+            gl.ActiveTexture(gl.TEXTURE3);
+            gl.BindTexture(gl.TEXTURE_2D, self.hero_tree_leaf_tex);
+        }
+        for (0..self.hero_tree_levels) |lvl| {
+            const meshes = &self.hero_tree[lvl];
+            if (meshes.bark.vao == 0) continue;
+            for (0..DITHER_STEPS) |step| {
+                const n = buckets.counts[lvl][step];
+                if (n == 0) continue;
+                const dither = @as(f32, @floatFromInt(step + 1)) / @as(f32, DITHER_STEPS);
+                gl.BindBuffer(gl.ARRAY_BUFFER, self.hero_tree_instances[lvl]);
+                gl.BufferData(gl.ARRAY_BUFFER, @intCast(n * @sizeOf(Prop)), &buckets.props[lvl][step], gl.STATIC_DRAW);
+                self.depth_shader.setFloat("u_dither", dither);
+                self.depth_shader.setFloat("u_alpha_test", 0.0);
+                gl.BindVertexArray(meshes.bark.vao);
+                gl.DrawElementsInstanced(gl.TRIANGLES, @intCast(meshes.bark.index_count), gl.UNSIGNED_INT, 0, @intCast(n));
+                if (leaf_ready and meshes.leaf.vao != 0) {
+                    self.depth_shader.setFloat("u_alpha_test", 1.0);
+                    self.depth_shader.setFloat("u_alpha_cut", 0.5);
+                    gl.BindVertexArray(meshes.leaf.vao);
+                    gl.DrawElementsInstanced(gl.TRIANGLES, @intCast(meshes.leaf.index_count), gl.UNSIGNED_INT, 0, @intCast(n));
+                    self.depth_shader.setFloat("u_alpha_test", 0.0);
+                }
+            }
+        }
+        self.depth_shader.setFloat("u_dither", 1.0);
     }
 
     /// Imported near-rocks. The full-resolution Poly Haven rock is 3,304 triangles, so the budget is
@@ -2139,6 +2289,7 @@ pub const PropRenderer = struct {
         // Alpha test belongs to the hero-tree leaf draw only; every other draw starts without it.
         self.shader.setFloat("u_alpha_test", 0.0);
         self.shader.setFloat("u_alpha_cut", 0.5);
+        self.shader.setFloat("u_dither", 1.0);
         self.shader.setFloat("u_arm_rough_scale", self.arm_rough_scale);
         self.shader.setFloat("u_arm_rough_bias", self.arm_rough_bias);
         self.shader.setFloat("u_spec_strength", self.spec_strength);

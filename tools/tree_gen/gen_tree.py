@@ -64,6 +64,10 @@ def parse_args():
     p.add_argument("--sub-density", type=float, default=5.0)
     p.add_argument("--branch-start", type=float, default=0.17)
     p.add_argument("--sub-start", type=float, default=0.13)
+    # Collapse ratio for the bark only, for L1/L2 levels. The mesher's radial/resolution knobs
+    # barely move the bark count (measured 37-39k at radial 3-6, res 0-2), so a cheaper level needs
+    # decimation. Leaves must not be decimated: their cards are two triangles each.
+    p.add_argument("--decimate", type=float, default=1.0)
     return p.parse_args(argv)
 
 
@@ -284,6 +288,14 @@ def main():
     leaf_tris = len(leaves_me.loop_triangles)
 
     out = args.out
+    if args.decimate < 1.0:
+        mod = bark_ob.modifiers.new("lod_decimate", "DECIMATE")
+        mod.decimate_type = "COLLAPSE"
+        mod.ratio = args.decimate
+        bpy.context.view_layer.objects.active = bark_ob
+        bpy.ops.object.modifier_apply(modifier=mod.name)
+        bark_me.calc_loop_triangles()
+        bark_tris = len(bark_me.loop_triangles)
     export_single(bark_ob, out + "_bark.glb")
     export_single(leaf_ob, out + "_leaves.glb")
 

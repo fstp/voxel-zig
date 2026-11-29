@@ -552,15 +552,49 @@ pub fn main(init: std.process.Init) !void {
     const hero_tree_leaf: []const u8 = init.environ_map.get("VOXEL_HERO_TREE_LEAVES") orelse "assets/trees/pine_hero_leaves.glb";
     const hero_tree_on = if (init.environ_map.get("VOXEL_HERO_TREE")) |raw| !(raw.len > 0 and raw[0] == '0') else true;
     if (hero_tree_on and hero_tree_bark.len > 0 and hero_tree_leaf.len > 0) {
-        const tris = props.loadHeroTreeGlb(alloc, io, hero_tree_bark, hero_tree_leaf, 6.5) catch |err| blk: {
-            std.debug.print("hero trees: failed to load {s} + {s} ({s}); procedural trees kept\n", .{ hero_tree_bark, hero_tree_leaf, @errorName(err) });
-            break :blk 0;
+        const levels = [_]struct { bark: []const u8, leaf: []const u8 }{
+            .{ .bark = hero_tree_bark, .leaf = hero_tree_leaf },
+            .{
+                .bark = init.environ_map.get("VOXEL_HERO_TREE_L1_BARK") orelse "assets/trees/pine_hero_l1_bark.glb",
+                .leaf = init.environ_map.get("VOXEL_HERO_TREE_L1_LEAVES") orelse "assets/trees/pine_hero_l1_leaves.glb",
+            },
+            .{
+                .bark = init.environ_map.get("VOXEL_HERO_TREE_L2_BARK") orelse "assets/trees/pine_hero_l2_bark.glb",
+                .leaf = init.environ_map.get("VOXEL_HERO_TREE_L2_LEAVES") orelse "assets/trees/pine_hero_l2_leaves.glb",
+            },
         };
-        if (tris > 0) std.debug.print("hero trees: {d} triangles across bark+leaves, scaled to 6.5 m\n", .{tris});
+        var levels_loaded: usize = 0;
+        for (levels, 0..) |lp, level| {
+            if (lp.bark.len == 0 or lp.leaf.len == 0) break;
+            // A level that is missing (or fails to parse) ends the chain; the tier degrades to the
+            // levels that did load rather than falling back to the procedural trees entirely.
+            const tris = props.loadHeroTreeLevel(alloc, io, level, lp.bark, lp.leaf, 6.5) catch |err| {
+                if (level == 0) {
+                    std.debug.print("hero trees: failed to load {s} + {s} ({s}); procedural trees kept\n", .{ lp.bark, lp.leaf, @errorName(err) });
+                    break;
+                }
+                std.debug.print("hero trees: L{d} unavailable ({s}: {s}), chain stops at {d} level(s)\n", .{ level, lp.bark, @errorName(err), levels_loaded });
+                break;
+            };
+            levels_loaded += 1;
+            std.debug.print("hero trees: L{d} {d} triangles across bark+leaves\n", .{ level, tris });
+        }
     }
     // Diagnostic: move the hero cutoff, so the swap can be put in the middle of one frame.
     if (init.environ_map.get("VOXEL_HERO_TREE_DISTANCE")) |raw| {
         props.hero_tree_distance = std.fmt.parseFloat(f32, std.mem.trim(u8, raw, " \t")) catch props.hero_tree_distance;
+    }
+    props.updateHeroTreeBands();
+    // Diagnostic: comma-separated band cutoffs, so all three levels and both dissolve windows can be
+    // put inside one frame (e.g. VOXEL_HERO_TREE_BANDS=5,8,11 at the forest spawn).
+    if (init.environ_map.get("VOXEL_HERO_TREE_BANDS")) |raw| {
+        var it = std.mem.splitScalar(u8, raw, ',');
+        var i: usize = 0;
+        while (it.next()) |tok| : (i += 1) {
+            if (i >= props.hero_tree_bands.len) break;
+            props.hero_tree_bands[i] = std.fmt.parseFloat(f32, std.mem.trim(u8, tok, " \t")) catch props.hero_tree_bands[i];
+        }
+        std.debug.print("hero tree bands (override): {d:.1} / {d:.1} / {d:.1} m\n", .{ props.hero_tree_bands[0], props.hero_tree_bands[1], props.hero_tree_bands[2] });
     }
     // ADR 0058 A/B: VOXEL_MOSS=0 draws the same stones with the layer removed. Without this the
     // only evidence for "the moss changed that pixel" is the shader source.
