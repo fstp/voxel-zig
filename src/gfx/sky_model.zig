@@ -45,6 +45,8 @@ pub const Params = struct {
     /// Fraction of the single-scattered sky folded back in as multiple scattering. It lifts the
     /// shadow side of the sky; 0 is pure single scattering, which reads too black at sunset.
     multi_scatter: f32 = 0.35,
+    /// The aerial pass runs a thinner medium than the sky (see u_beta_scale).
+    aerial_density: f32 = 0.30,
 };
 
 /// Shared GLSL: the medium, the ray/sphere intersection, the phase functions, the transmittance LUT
@@ -63,6 +65,10 @@ const common_glsl =
     \\uniform vec3  u_sun_intensity;
     \\uniform vec3  u_ground_albedo;
     \\uniform float u_multi_scatter;
+    \\// Scales the medium for one pass. The air is compressed into a few hundred metres so the sky has
+    \\// a physical vertical optical depth, and at that compression a 200 m view is several kilometres
+    \\// of real air: the aerial pass uses a thinner medium or every island 200 m away washes to white.
+    \\uniform float u_beta_scale;
     \\uniform sampler2D u_transmittance;
     \\
     \\vec2 raySphere(vec3 ro, vec3 rd, float radius) {
@@ -118,7 +124,7 @@ const common_glsl =
     \\        vec3 p = ro + rd * (float(i) + 0.5) * dt;
     \\        float r = max(length(p), u_rg + 0.001);
     \\        vec2 dens = densityAt(r - u_rg);
-    \\        tau += (u_beta_r * dens.x + vec3(u_beta_m_ext * dens.y)) * dt;
+    \\        tau += (u_beta_r * dens.x + vec3(u_beta_m_ext * dens.y)) * u_beta_scale * dt;
     \\        vec3 t_sun = transmittanceToSpace(r, dot(normalize(p), u_sun_dir));
     \\        vec3 energy = exp(-tau) * t_sun;
     \\        rayleigh += u_beta_r * dens.x * energy * dt;
@@ -284,6 +290,7 @@ pub const SkyModel = struct {
     vao: u32 = 0,
 
     built: bool = false,
+    aerial_checked: bool = false,
     last_sun: [3]f32 = .{ 0.0, -1.0, 0.0 },
     last_eye_alt: f32 = -1e9,
 
@@ -364,6 +371,7 @@ pub const SkyModel = struct {
         shader.setFloat("u_mie_g", self.params.mie_g);
         shader.setVec3("u_ground_albedo", .{ 0.30, 0.30, 0.32 });
         shader.setFloat("u_multi_scatter", self.params.multi_scatter);
+        shader.setFloat("u_beta_scale", 1.0);
         shader.setVec3("u_sun_intensity", .{ self.params.sun_intensity, self.params.sun_intensity, self.params.sun_intensity });
     }
 
@@ -488,9 +496,17 @@ pub fn radiance(self: *const SkyModel, sun_dir: [3]f32, altitude: f32, dir: [3]f
         self.aerial_program.setVec3("u_sun_dir", sun_dir);
         self.aerial_program.setFloat("u_ap_far", ap_far);
         self.aerial_program.setFloat("u_multi_scatter", self.params.multi_scatter);
+        self.aerial_program.setFloat("u_beta_scale", self.params.aerial_density);
         bindTex(0, "u_transmittance", self.transmittance_tex, &self.aerial_program);
         for (0..AERIAL_D) |slice| {
             gl.FramebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, self.aerial_tex, 0, @intCast(slice));
+            if (!self.aerial_checked) {
+                self.aerial_checked = true;
+                const status = gl.CheckFramebufferStatus(gl.FRAMEBUFFER);
+                if (status != gl.FRAMEBUFFER_COMPLETE) {
+                    std.debug.print("atmosphere: aerial framebuffer incomplete (0x{x})\n", .{status});
+                }
+            }
             self.aerial_program.setFloat("u_slice", @as(f32, @floatFromInt(slice + 1)) / @as(f32, @floatFromInt(AERIAL_D)));
             gl.DrawArrays(gl.TRIANGLES, 0, 3);
         }

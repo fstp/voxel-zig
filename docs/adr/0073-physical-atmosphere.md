@@ -47,15 +47,21 @@ Done since the first commit:
    heights 300/110. It still saturates near the horizon, which is what a bright sky does, but it no
    longer blows out the top of the frame.
 
-Still open, and the reason this is not the default:
+4. **The water reflects the LUT.** Its reflection fallback used the ramp gradient, so the sea was
+   reflecting a sky nobody can see; it now samples the sky-view LUT through the same parameterisation
+   the sky pass uses, tonemapped into the linear range the water composites in. That is what removed
+   the pale film over the bay.
+5. **The model is the default.** `VOXEL_ATMOS=0` returns to the ramp.
 
-- **The water still reflects the ramp sky**, not the LUT. The sea is the brightest surface in the
-  frame and it is reflecting a sky that is no longer the one being drawn, so it reads too pale.
-  Fix is the same trick as the ranges: sample the sky-view LUT in `water_renderer`'s reflection
-  fallback.
-- **No multiple-scattering LUT.** The isotropic fraction scaled by path transmittance remains; it is
-  the difference between a believable twilight and a flat one.
-- Cloud shapes read soft and large against the sharper physical sky.
+## The aerial-perspective LUT is wired but off
 
-Kept behind `VOXEL_ATMOS=1`; `0` (default) is the ADR 0072 ramp plus analytic aerial perspective.
-`VOXEL_AP_FAR` sets the LUT's far distance.
+`VOXEL_AP=1` turns it on and it washes distant terrain to white: the same camera and sun with
+`VOXEL_AP=0` gives (82, 99, 75) on the near island where the LUT gives (103, 122, 133). The
+framebuffer is complete, the layer attachment is right, the camera inverse is not singular, and the
+medium is already scaled to 0.30 for that pass, so the fault is in the radiance the LUT accumulates,
+not the plumbing. Until it is found, surfaces use the ADR 0072 analytic path, which agrees with the
+physical sky closely enough that the two are hard to tell apart at these distances.
+
+Recorded for the next pass: compare a single LUT texel against `SkyModel.radiance` evaluated over
+the same path length. The CPU mirror already exists and is the natural oracle.
+

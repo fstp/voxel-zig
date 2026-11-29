@@ -247,9 +247,16 @@ const fragment_src =
     \\        refl = texture(u_reflection, clamp(uv, vec2(0.001), vec2(0.999))).rgb;
     \\    } else {
     \\        vec3 r = reflect(-view, n);
-    \\        float h = clamp(r.y, 0.0, 1.0);
-    \\        refl = mix(u_horizon, u_zenith, pow(h, 0.45));
-    \\        refl += u_sun_colour * pow(max(dot(r, u_sun_dir), 0.0), 400.0) * 2.0;
+    \\        if (u_sky_lut_on > 0.5) {
+    \\            // The sky the water reflects has to be the sky that is drawn (ADR 0073). Sampling the
+    \\            // ramp here left the sea reflecting a gradient nobody can see, which read as a pale
+    \\            // film over the whole bay.
+    \\            refl = skyLutRadiance(r, u_sun_dir);
+    \\        } else {
+    \\            float h = clamp(r.y, 0.0, 1.0);
+    \\            refl = mix(u_horizon, u_zenith, pow(h, 0.45));
+    \\            refl += u_sun_colour * pow(max(dot(r, u_sun_dir), 0.0), 400.0) * 2.0;
+    \\        }
     \\    }
     \\    if (u_debug > 0.5) {
     \\        frag_colour = vec4(pow(max(refl, 0.0), vec3(0.4545)), 1.0);
@@ -338,6 +345,10 @@ pub const WaterRenderer = struct {
     ap_tex: u32 = 0,
     ap_far: f32 = 2500.0,
     screen: [2]f32 = .{ 1920.0, 1080.0 },
+    /// Sky-view LUT for the reflection fallback (ADR 0073).
+    sky_lut_tex: u32 = 0,
+    sky_lut_on: bool = false,
+    lut_scale: f32 = 1.0,
     /// VOXEL_WATER_FAR=0 removes the far-water ripple, the A/B that proved the banding came
     /// from one sine carrying the whole far field.
     far_on: bool = true,
@@ -533,6 +544,11 @@ pub const WaterRenderer = struct {
         self.shader.setFloat("u_fog_veil", self.fog_veil);
         self.shader.setFloat("u_fog_veil_start", self.fog_veil_start);
         self.shader.setFloat("u_ap_on", if (self.ap_on) 1.0 else 0.0);
+        self.shader.setFloat("u_sky_lut_on", if (self.sky_lut_on) 1.0 else 0.0);
+        self.shader.setFloat("u_lut_scale", self.lut_scale);
+        gl.ActiveTexture(gl.TEXTURE7);
+        gl.BindTexture(gl.TEXTURE_2D, self.sky_lut_tex);
+        self.shader.setInt("u_sky_lut", 7);
         self.shader.setFloat("u_ap_far", self.ap_far);
         self.shader.setFloat2("u_screen", self.screen);
         gl.ActiveTexture(gl.TEXTURE5);

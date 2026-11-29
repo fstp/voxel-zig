@@ -16,9 +16,30 @@ pub const glsl =
     \\// a distance, precomputed over the camera frustum by sky_model.zig. When u_ap_on is 0 the
     \\// analytic path below runs instead.
     \\uniform sampler3D u_aerial;
+    \\uniform sampler2D u_sky_lut;   // the physical sky-view LUT (ADR 0073)
+    \\uniform float u_sky_lut_on;
+    \\uniform float u_lut_scale;
     \\uniform float u_ap_on;
     \\uniform float u_ap_far;
     \\uniform vec2 u_screen;
+    \\
+    \\// The LUT's own parameterisation, from a direction: azimuth away from the sun on x, zenith
+    \\// angle (sqrt-biased) on y. Must match skyViewDir() in sky_model.zig.
+    \\vec2 skyLutUV(vec3 dir, vec3 sun_dir) {
+    \\    vec3 sun_az = normalize(vec3(sun_dir.x, 0.0, sun_dir.z));
+    \\    vec3 right = normalize(cross(sun_az, vec3(0.0, 1.0, 0.0)));
+    \\    float az = atan(dot(dir.xz, right.xz), dot(dir.xz, sun_az.xz));
+    \\    float zen = acos(clamp(dir.y, -1.0, 1.0));
+    \\    float v = zen / (3.14159265 * 0.5);
+    \\    return vec2(az / 3.14159265 * 0.5 + 0.5, v * v);
+    \\}
+    \\
+    \\// Sky radiance in a direction, tonemapped into the linear range the surfaces work in, so a
+    \\// reflection of the sky is the same sky the sky pass draws.
+    \\vec3 skyLutRadiance(vec3 dir, vec3 sun_dir) {
+    \\    vec3 L = texture(u_sky_lut, skyLutUV(dir, sun_dir)).rgb * u_lut_scale;
+    \\    return 1.0 - exp(-max(L, 0.0));
+    \\}
     \\
     \\// The sky's radiance in a direction: the same gradient and sun glow the sky pass draws, plus
     \\// the low-altitude haze lift, so a surface fading in fog converges to what is behind it.

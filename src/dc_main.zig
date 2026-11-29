@@ -259,7 +259,16 @@ pub fn main(init: std.process.Init) !void {
     // Physical sky and aerial perspective (ADR 0073). VOXEL_ATMOS=0 keeps the hand-authored ramp.
     var sky_model = try vz.gfx.SkyModel.init();
     defer sky_model.deinit();
+    // The physical atmosphere is the default now (ADR 0073). VOXEL_ATMOS=0 falls back to the
+    // hand-authored ramp plus the analytic aerial perspective of ADR 0072.
     var use_atmos_lut = true;
+    // The aerial LUT is wired but NOT the default: its in-scatter washes distant terrain to white
+    // (the sky LUT and the analytic path are both fine), so surfaces use the analytic path from
+    // ADR 0072 until that is fixed. VOXEL_AP=1 turns the LUT on for that work.
+    var use_ap_lut = false;
+    if (init.environ_map.get("VOXEL_AP")) |raw| {
+        if (raw.len > 0 and raw[0] == '1') use_ap_lut = true;
+    }
     if (init.environ_map.get("VOXEL_ATMOS")) |raw| {
         if (raw.len > 0 and raw[0] == '0') use_atmos_lut = false;
     }
@@ -305,6 +314,7 @@ pub fn main(init: std.process.Init) !void {
     var cloud_shift = Vec3.init(0, 0, 0);
     var water_clock: f32 = 0;
     var inside_warned: bool = false;
+    var vp_inv_warned: bool = false;
     // Height-fog coefficients: a thin layer hugging the low ground, scale height 25 m, reaching
     // ~40 % at 200 m from the eye at terrain height. Density is a tuning constant, not a physical
     // atmosphere constant (ADR 0021).
@@ -1408,14 +1418,21 @@ pub fn main(init: std.process.Init) !void {
                 hor[1] += c[1] * 0.25;
                 hor[2] += c[2] * 0.25;
             }
-            const zen_v = Vec3.init(zen[0], zen[1], zen[2]);
-            const hor_v = Vec3.init(hor[0], hor[1], hor[2]);
+            // radiance() returns display space, like the sky pass. The lighting is linear, so it has
+            // to be converted or the SH comes out ~3x too bright and the terrain blows to white.
+            const to_lin = struct {
+                fn f(x: f32) f32 {
+                    return std.math.pow(f32, @max(x, 0.0), 2.2);
+                }
+            }.f;
+            const zen_v = Vec3.init(to_lin(zen[0]), to_lin(zen[1]), to_lin(zen[2]));
+            const hor_v = Vec3.init(to_lin(hor[0]), to_lin(hor[1]), to_lin(hor[2]));
             // The model returns display-space radiance, which is brighter than the ramp's linear
             // ambient; these fractions put the ground bounce where the ramp path had it.
             lighting.ambient_sky = zen_v.scale(0.22).add(hor_v.scale(0.10));
             lighting.ambient_ground = hor_v.scale(0.10);
             sky_sh = sun_mod.skyShFromColours(zen_v, hor_v);
-            sky.range_colour = hor_v;
+            sky.range_colour = Vec3.init(hor[0], hor[1], hor[2]);
         }
         // Water streams a bounded slice per frame while a patch is pending: the swap frame used to
         // submit the whole grid at once, which cost 4-5 ms of CPU wait (ADR 0057).
@@ -1456,7 +1473,12 @@ pub fn main(init: std.process.Init) !void {
             // The aerial LUT depends on the camera, so it is rebuilt every frame. It covers the
             // whole view distance: past it the last slice is reused, which is the same clamp the
             // shader does.
-            const vp_inv = camera.viewProjection(aspect).inverse() orelse vp;
+            const vp_inv_opt = camera.viewProjection(aspect).inverse();
+            if (vp_inv_opt == null and !vp_inv_warned) {
+                vp_inv_warned = true;
+                std.debug.print("atmosphere: view-projection is singular, aerial LUT disabled\n", .{});
+            }
+            const vp_inv = vp_inv_opt orelse vp;
             sky_model.buildAerial(
                 vp_inv.m,
                 .{ camera.position.x, camera.position.y, camera.position.z },
@@ -1484,19 +1506,22 @@ pub fn main(init: std.process.Init) !void {
         // parameters. Set once per frame on every surface renderer (ADR 0072).
         const fog_zenith = Vec3.init(encode(ramp.zenith.x), encode(ramp.zenith.y), encode(ramp.zenith.z));
         // The aerial LUT is built for this camera; hand it to every surface renderer.
-        renderer.ap_on = use_atmos_lut;
+        renderer.ap_on = use_atmos_lut and use_ap_lut;
         renderer.ap_tex = sky_model.aerial_tex;
         renderer.ap_far = ap_far;
         renderer.screen = .{ @floatFromInt(window.width), @floatFromInt(window.height) };
-        grass.ap_on = use_atmos_lut;
+        grass.ap_on = use_atmos_lut and use_ap_lut;
         grass.ap_tex = sky_model.aerial_tex;
         grass.ap_far = ap_far;
         grass.screen = .{ @floatFromInt(window.width), @floatFromInt(window.height) };
-        props.ap_on = use_atmos_lut;
+        props.ap_on = use_atmos_lut and use_ap_lut;
         props.ap_tex = sky_model.aerial_tex;
         props.ap_far = ap_far;
         props.screen = .{ @floatFromInt(window.width), @floatFromInt(window.height) };
-        water.ap_on = use_atmos_lut;
+        water.sky_lut_on = use_atmos_lut;
+        water.sky_lut_tex = sky_model.skyview_tex;
+        water.lut_scale = 1.0;
+        water.ap_on = use_atmos_lut and use_ap_lut;
         water.ap_tex = sky_model.aerial_tex;
         water.ap_far = ap_far;
         water.screen = .{ @floatFromInt(window.width), @floatFromInt(window.height) };
