@@ -1,0 +1,62 @@
+version: '3'
+
+# Task (go-task) build file for voxel-zig. `task --list` shows this list.
+#
+# ReleaseFast is the playable build: `zig build run` is Debug and streams at ~8 fps with ~200 ms
+# frames (ADR 0064). The `run` task therefore depends on the release build, and `run:debug` exists
+# only for debugging, where the frame rate does not matter.
+
+vars:
+  BIN: ./zig-out/bin/voxel-zig
+
+tasks:
+  default:
+    desc: List the available tasks
+    cmds:
+      - task --list
+
+  build:
+    desc: Build the release binary (ReleaseFast, the playable build)
+    aliases: [release]
+    cmds:
+      - zig build -Doptimize=ReleaseFast
+    sources:
+      - build.zig
+      - build.zig.zon
+      - src/**/*.zig
+      - src/shaders/**
+    generates:
+      - zig-out/bin/voxel-zig
+
+  build:debug:
+    desc: Build a debug binary (slow; use it for the debugger, not for playing)
+    aliases: [debug]
+    cmds:
+      - zig build
+
+  run:
+    desc: Run the release build
+    deps: [build]
+    cmds:
+      - '{{.BIN}}'
+
+  run:debug:
+    desc: Run the debug build
+    deps: ['build:debug']
+    cmds:
+      - '{{.BIN}}'
+
+  test:
+    desc: Run the unit tests
+    cmds:
+      - zig build test
+
+  clean:
+    desc: Remove build artefacts
+    cmds:
+      - rm -rf zig-out .zig-cache
+
+  fmt:
+    desc: Format the sources
+    cmds:
+      - zig fmt src build.zig
