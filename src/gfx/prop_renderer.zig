@@ -809,9 +809,10 @@ pub const PropRenderer = struct {
     /// Cumulative count of level changes, printed in the fps line. A stationary camera must hold at
     /// a handful (one per tree at most); a climb while standing still is the flip-flop bug back.
     hero_level_switches: usize = 0,
-    /// Per-frame (level, dither step) buckets. A field, not a local: 4 levels x 8 steps x 512 props
-    /// is ~400 KB, which has no business on a stack frame.
-    hero_buckets: HeroBuckets = .{},
+    /// Per-frame (level, dither step) buckets, heap-allocated in init: 4 levels x 8 steps x 2048
+    /// props is ~1.6 MB, which overflows the stack when the renderer is returned by value in a Debug
+    /// build (it segfaulted in PropRenderer.init the moment the set grew past a few hundred KB).
+    hero_buckets: *HeroBuckets = undefined,
     hero_tree_sel_valid: bool = false,
     hero_tree_sel_eye: Vec3 = Vec3.init(0, 0, 0),
     /// Metres. `HERO_TREE_DISTANCE` unless VOXEL_HERO_TREE_DISTANCE moves it, which is how the
@@ -860,6 +861,8 @@ pub const PropRenderer = struct {
         var depth_shader = try Shader.init(vertex_src, depth_fragment_src);
         errdefer depth_shader.deinit();
         var self = PropRenderer{ .shader = shader, .depth_shader = depth_shader };
+        self.hero_buckets = try alloc.create(HeroBuckets);
+        self.hero_buckets.* = .{};
         errdefer self.deinit(alloc);
 
         // Moss maps (ADR 0058). Missing files are not fatal: the rock keeps its Poly Haven
@@ -948,6 +951,7 @@ pub const PropRenderer = struct {
     }
 
     pub fn deinit(self: *PropRenderer, alloc: std.mem.Allocator) void {
+        alloc.destroy(self.hero_buckets);
         self.rocks.deinit(alloc);
         self.hero_rest.deinit(alloc);
         if (self.hero_mesh.vao != 0) destroyMesh(&self.hero_mesh);
@@ -1391,7 +1395,7 @@ pub const PropRenderer = struct {
         if (!self.hero_tree_ready or self.hero_tree_count == 0) return;
         const frustum = Frustum.fromMatrix(&view_projection.m);
         self.fillHeroBuckets(eye, &frustum);
-        const buckets = &self.hero_buckets;
+        const buckets = self.hero_buckets;
         const leaf_ready = self.hero_tree_leaf_tex != 0;
         if (leaf_ready) {
             self.shader.setInt("u_albedo_tex", 3);
@@ -1434,7 +1438,7 @@ pub const PropRenderer = struct {
         // into the shadow map, a tree outside the light frustum does not.
         const frustum = Frustum.fromMatrix(&view_projection.m);
         self.fillHeroBuckets(eye, &frustum);
-        const buckets = &self.hero_buckets;
+        const buckets = self.hero_buckets;
         self.depth_shader.use();
         self.depth_shader.setMat4("u_view_proj", view_projection.m);
         self.depth_shader.setFloat("u_time", time);
