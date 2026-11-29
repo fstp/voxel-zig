@@ -5,9 +5,14 @@ version: '3'
 # ReleaseFast is the playable build: `zig build run` is Debug and streams at ~8 fps with ~200 ms
 # frames (ADR 0064). The `run` task therefore depends on the release build, and `run:debug` exists
 # only for debugging, where the frame rate does not matter.
+#
+# The two builds use DIFFERENT prefixes on purpose. With both writing zig-out/bin/voxel-zig, running
+# `task build:debug` and then `task run` launched the debug binary: `task build` saw the sources
+# unchanged, reported "up to date", and the file on disk was the one the debug task had just written.
 
 vars:
-  BIN: ./zig-out/bin/voxel-zig
+  BIN_RELEASE: ./zig-out/bin/voxel-zig
+  BIN_DEBUG: ./zig-out/debug/bin/voxel-zig
 
 tasks:
   default:
@@ -32,19 +37,26 @@ tasks:
     desc: Build a debug binary (slow; use it for the debugger, not for playing)
     aliases: [debug]
     cmds:
-      - zig build
+      - zig build --prefix zig-out/debug
+    sources:
+      - build.zig
+      - build.zig.zon
+      - src/**/*.zig
+      - src/shaders/**
+    generates:
+      - zig-out/debug/bin/voxel-zig
 
   run:
     desc: Run the release build
     deps: [build]
     cmds:
-      - '{{.BIN}}'
+      - '{{.BIN_RELEASE}}'
 
   run:debug:
     desc: Run the debug build
     deps: ['build:debug']
     cmds:
-      - '{{.BIN}}'
+      - '{{.BIN_DEBUG}}'
 
   test:
     desc: Run the unit tests
