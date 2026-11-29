@@ -25,10 +25,33 @@ pub const SEA_LEVEL: f32 = 55.0;
 /// 157 ms because of it. Sampling the noise once is cheaper AND smoother: the block generator's
 /// height is an integer, so the blend still carried a 1 m staircase that DC faithfully reproduced.
 pub fn heightAt(x: f32, z: f32) f32 {
-    const base: f32 = 62.0;
+    const base: f32 = 50.0;
     const big = noise.fbm2(SEED, x * 0.009, z * 0.009, 4, 2.0, 0.5);
     const detail = noise.fbm2(SEED + 7, x * 0.041, z * 0.041, 3, 2.0, 0.5);
-    return base + 22.0 * big + 3.0 * detail;
+    // Ridged multifractal: fold each octave around zero (1-|n|) and square it, so every scale
+    // carries a crest. A single folded fBm gives one broad dome per 285 m and reads as a mesa with
+    // vertical walls; folding per octave is what produces peaks, saddles and ribs.
+    // Domain warp: displacing the sample position with another smooth field turns the flat, broad
+    // crests a plain ridged fBm produces into irregular summits and saddles.
+    const wx = x + 26.0 * noise.perlin2(SEED + 202, x * 0.006, z * 0.006);
+    const wz = z + 26.0 * noise.perlin2(SEED + 203, z * 0.006, x * 0.006);
+    var sum: f32 = 0;
+    var amp: f32 = 1;
+    var total: f32 = 0;
+    var freq: f32 = 0.0038;
+    var i: u8 = 0;
+    while (i < 5) : (i += 1) {
+        const n = noise.perlin2(SEED + 101 +% @as(u32, i) * 7919, wx * freq, wz * freq);
+        const folded = 1.0 - @abs(n);
+        sum += amp * folded * folded;
+        total += amp;
+        amp *= 0.52;
+        freq *= 2.03;
+    }
+    const mountain = sum / total; // 0..1, crests near 1
+    // Mountains only where the continent term is high, so the lowlands keep the sea and the lakes.
+    const mask = std.math.clamp((big + 0.20) / 0.55, 0.0, 1.0);
+    return base + 16.0 * big + 74.0 * mountain * mask + 3.0 * detail;
 }
 
 pub const Vertex = extern struct {

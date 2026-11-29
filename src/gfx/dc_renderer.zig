@@ -354,14 +354,20 @@ const fragment_src: [:0]const u8 =
     \\        vec4 m = noised(v_pos * 0.055 + vec3(7.1, 2.3, 4.9));
     \\        mott = m.x;
     \\        float warp = m.x - 0.5;
-    \\        float up = normalize(v_nrm).y;
-    \\        float snow_h = u_snow_line + warp * 2.0;
-    \\        snow = smoothstep(snow_h, snow_h + 3.0, v_pos.y)
-    \\             * smoothstep(0.65, 0.85, up);
-    \\        // Break the cap with bare rock patches and give the snow surface a drift normal:
-    \\        // without this the plateau reads as one flat white slab.
+    \\        // Snow is altitude AND slope, evaluated on the BUMPED normal rather than the geometric
+    \\        // one: that is what lets it settle into ledges and pits and slide off the faces. The
+    \\        // altitude threshold is warped +-4 m so the line is ragged, and a wide second band turns
+    \\        // the summits solid white instead of leaving rock ribs through the cap.
+    \\        float up = normalize(n).y;
+    \\        float slope = 1.0 - up;
+    \\        float snow_h = u_snow_line - 3.0 + warp * 8.0;
+    \\        float alt = smoothstep(snow_h, snow_h + 9.0, v_pos.y);
+    \\        alt = max(alt, smoothstep(u_snow_line + 14.0, u_snow_line + 30.0, v_pos.y + warp * 3.0));
+    \\        float snow_slope = 1.0 - smoothstep(0.36, 0.66, slope);
+    \\        snow = alt * snow_slope;
+    \\        // Thin drift breaks up on the ribs; the summits keep their cap.
     \\        vec4 d = noised(v_pos * 0.45 + vec3(13.0, 2.0, 7.0));
-    \\        snow *= 1.0 - 0.55 * smoothstep(0.35, 0.60, d.x);
+    \\        snow *= 1.0 - 0.30 * smoothstep(0.42, 0.70, d.x) * (1.0 - alt * 0.6);
     \\        n = normalize(n + (d.yzw * 0.9 + m.yzw * 0.3) * snow);
     \\        float shore = abs(v_pos.y - u_sea_level) + warp * 1.5;
     \\        mud = (1.0 - smoothstep(0.0, u_mud_band, shore))
@@ -455,7 +461,7 @@ const fragment_src: [:0]const u8 =
     \\        surf = mix(surf, vec3(0.84, 0.88, 0.95) * (0.90 + 0.12 * mott), snow);
     \\    }
     \\    // Snow is a bright diffuse surface; wet mud needs a specular rim to read as wet.
-    \\    float exposure = mix(0.16, 0.34, snow);
+    \\    float exposure = mix(0.16, 0.40, snow);
     \\    exposure *= mix(1.0, 0.92, mud * (1.0 - snow));
     \\    vec3 c = surf * (amb + u_sun_colour * ndl * 1.15 * shadow * mix(0.72, 1.0, ao)) * exposure;
     \\    vec3 view = normalize(u_eye - v_pos);

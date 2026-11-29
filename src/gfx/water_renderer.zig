@@ -148,13 +148,30 @@ const fragment_src =
     \\vec3 detailNormal(vec3 n, vec2 p, float t, float dist) {
     \\    vec2 d1 = normalize(vec2(0.8, 0.6));
     \\    vec2 d2 = normalize(vec2(-0.6, 0.8));
+    \\    // Sub-metre chop can only be resolved close to the eye. Left in at distance it aliases into a
+    \\    // checkerboard on the specular, which is exactly what the first version did.
+    \\    float near_amp = 0.075 * (1.0 - smoothstep(18.0, 75.0, dist));
     \\    float f1 = sin(dot(p, d1) * 2.9 + t * 2.4);
     \\    float f2 = sin(dot(p, d2) * 5.3 - t * 3.1);
     \\    float f3 = sin(dot(p, d1) * 9.7 + dot(p, d2) * 3.9 + t * 4.6);
-    \\    float amp = 0.070 * (1.0 - smoothstep(40.0, 220.0, dist));
-    \\    n = normalize(n + vec3(d1.x * (f1 + 0.5 * f3), 0.0, d1.y * (f1 + 0.5 * f3)) * amp * 2.0);
-    \\    n = normalize(n + vec3(d2.x * f2, 0.0, d2.y * f2) * amp * 1.6);
+    \\    n = normalize(n + vec3(d1.x * (f1 + 0.5 * f3), 0.0, d1.y * (f1 + 0.5 * f3)) * near_amp * 2.0);
+    \\    n = normalize(n + vec3(d2.x * f2, 0.0, d2.y * f2) * near_amp * 1.6);
+    \\    // One broad ripple carries the surface out to the fog without aliasing.
+    \\    float far_amp = 0.045 * (1.0 - smoothstep(60.0, 240.0, dist));
+    \\    float f4 = sin(dot(p, d2) * 0.85 + dot(p, d1) * 0.3 + t * 0.8);
+    \\    n = normalize(n + vec3(d2.x * f4, 0.0, d2.y * f4) * far_amp);
     \\    return n;
+    \\}
+    \\
+    \\float hash21(vec2 p) {
+    \\    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+    \\}
+    \\float vnoise(vec2 p) {
+    \\    vec2 i = floor(p);
+    \\    vec2 f = fract(p);
+    \\    vec2 u = f * f * (3.0 - 2.0 * f);
+    \\    return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
+    \\               mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x), u.y);
     \\}
     \\
     \\void main() {
@@ -222,9 +239,11 @@ const fragment_src =
     \\    // Crest foam: whitecaps where the displaced surface is at the top of its swing, stronger in
     \\    // deep water (a shallow lagoon has no whitecaps, it has ripples).
     \\    float crest = smoothstep(0.35, 0.85, v_wave / 0.30);
-    \\    float chop = 0.5 + 0.5 * sin(v_world.x * 2.7 + v_world.z * 1.9 + u_time * 1.7);
-    \\    chop *= 0.6 + 0.4 * sin(v_world.x * 7.3 - v_world.z * 5.1 - u_time * 2.3);
-    \\    float crest_foam = crest * chop * smoothstep(0.6, 3.0, depth) * 0.75;
+    \\    // Noise, not sines: a product of two sine trains peaks on a lattice, which read as a grid of
+    \\    // white squares over the whole lagoon.
+    \\    float fnoise = vnoise(v_world.xz * 0.65 + vec2(u_time * 0.30, -u_time * 0.20));
+    \\    fnoise = 0.62 * fnoise + 0.38 * vnoise(v_world.xz * 1.85 - vec2(u_time * 0.45, u_time * 0.10));
+    \\    float crest_foam = crest * crest * smoothstep(0.30, 0.78, fnoise) * smoothstep(0.6, 3.0, depth) * 0.85;
     \\    float foam_total = clamp(foam * 0.45 + crest_foam, 0.0, 1.0);
     \\    col = mix(col, vec3(0.78, 0.84, 0.82), foam_total);
     \\    if (u_refract < 0.5) alpha = max(alpha, foam_total * 0.8);

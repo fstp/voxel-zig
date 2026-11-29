@@ -762,6 +762,36 @@ pub fn main(init: std.process.Init) !void {
         }
         std.debug.print("water: deepest {d:.1} m at ({d:.0},{d:.0})\n", .{ best_d, best_x, best_z });
     }
+    // VOXEL_DC_TERRAIN_STATS=1: min/mean/max height and the highest point, for framing a mountain shot.
+    if (init.environ_map.get("VOXEL_DC_TERRAIN_STATS") != null) {
+        const px0: f32 = @floatFromInt(patch_origin * @as(i32, @intCast(CHUNK)));
+        const pz0: f32 = @floatFromInt(patch_origin_z * @as(i32, @intCast(CHUNK)));
+        const span: f32 = @floatFromInt(PATCH * @as(i32, @intCast(CHUNK)));
+        var lo: f32 = 1e9;
+        var hi: f32 = -1e9;
+        var sum: f32 = 0;
+        var n: usize = 0;
+        var hi_x: f32 = 0;
+        var hi_z: f32 = 0;
+        var z = pz0;
+        while (z < pz0 + span) : (z += 2.0) {
+            var x = px0;
+            while (x < px0 + span) : (x += 2.0) {
+                const h = dcw.heightAt(x, z);
+                lo = @min(lo, h);
+                sum += h;
+                n += 1;
+                if (h > hi) {
+                    hi = h;
+                    hi_x = x;
+                    hi_z = z;
+                }
+            }
+        }
+        std.debug.print("terrain: min {d:.1}  mean {d:.1}  max {d:.1}  highest at ({d:.0},{d:.0})  sea {d:.1}\n", .{
+            lo, sum / @as(f32, @floatFromInt(@max(n, 1))), hi, hi_x, hi_z, dcw.SEA_LEVEL,
+        });
+    }
 
     // ADR 0008: the engine draws into an sRGB framebuffer and every shader writes LINEAR, so the
     // hardware does the encode. The spike omitted this line, which is why its terrain looked washed
