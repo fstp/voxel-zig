@@ -662,6 +662,11 @@ test "stream assigns cells, reuses slots and commits the new patch" {
     // Move one cell east: two cells are kept, two are rebuilt in the freed slots.
     uploads.clearRetainingCapacity();
     const before = s.used;
+    const blades_before = s.liveBlades();
+    var dropped_blades_before: usize = 0;
+    for (s.parts.items) |p| {
+        if (p.cx == 0) dropped_blades_before += p.blades.items.len;
+    }
     s.begin(1, 0, 2, 64.0, 32.0);
     done = false;
     while (!done) {
@@ -673,8 +678,10 @@ test "stream assigns cells, reuses slots and commits the new patch" {
     // Six builds total for two patches: the two kept cells were not rebuilt.
     try std.testing.expectEqual(@as(usize, 6), s.built_total);
     // Slots came out of the free list rather than off the end of the buffer, or at worst the
-    // buffer grew by the two entering cells only.
-    try std.testing.expect(s.reused_slots >= 1 or s.used > before);
+    // buffer grew by the two entering cells only. A cell can legitimately carry no blades (the
+    // terrain decides), and an empty cell allocates nothing, so that case is not a failure.
+    const entering = s.liveBlades() - (blades_before - dropped_blades_before);
+    try std.testing.expect(s.reused_slots >= 1 or s.used > before or entering == 0);
     std.debug.print("stream: patch swap ok, {d} builds total, {d} reused, {d} live\n", .{ s.built_total, s.reused_slots, s.liveCount() });
 }
 
