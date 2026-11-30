@@ -301,14 +301,17 @@ const vertex_src: [:0]const u8 =
     \\uniform float u_time;
     \\uniform float u_anim_cutoff;
     \\uniform float u_anim_fade;
+    \\uniform float u_inst_dither;
     \\out vec3 v_col;
     \\out vec3 v_nrm;
     \\out vec3 v_world;
     \\out vec2 v_uv;
+    \\out float v_dither;
     \\void main() {
     \\    float yaw = a_imisc.x;
     \\    float scale = a_imisc.y;
-    \\    float tint = a_imisc.z;
+    \\    float tint = u_inst_dither > 0.5 ? 0.4444 : a_imisc.z;
+    \\    v_dither = u_inst_dither > 0.5 ? a_imisc.z : 1.0;
     \\    float c = cos(yaw);
     \\    float s = sin(yaw);
     \\    vec3 lp = a_pos * scale;
@@ -334,6 +337,7 @@ const fragment_src: [:0]const u8 =
     \\in vec3 v_nrm;
     \\in vec3 v_world;
     \\in vec2 v_uv;
+    \\in float v_dither;
     \\uniform vec3 u_eye;
     \\uniform vec3 u_sun_dir;
     \\uniform vec3 u_sun_colour;
@@ -372,10 +376,9 @@ const fragment_src: [:0]const u8 =
     \\uniform float u_alpha_test;
     \\uniform float u_alpha_cut;
     \\uniform float u_dither;
-    \\// LOD cross-fade (task 15.7): a tree drawn with u_dither < 1 keeps that fraction of
-    \\// its pixels, so the finer and coarser level can be drawn with complementary coverage
-    \\// and neither has to blend.
-    \\float ditherHash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+    \\// LOD cross-fade: Interleaved Gradient Noise (blue-noise-like screen-door pattern, far cleaner
+    \\// than white noise at 4K) driven by continuous per-instance `v_dither`.
+    \\float ditherHash(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
     \\// Moss layer (ADR 0058). Triplanar because rock UVs are either absent (procedural) or a
     \\// Atlas wrap from the GLB; world-space projection keeps the moss from stretching or swimming
     \\// as the player moves.
@@ -523,7 +526,8 @@ const fragment_src: [:0]const u8 =
     \\    return u_sun_colour * (spec * u_spec_strength * shadow);
     \\}
     \\void main() {
-    \\    if (u_dither < 0.999 && ditherHash(gl_FragCoord.xy) > u_dither) discard;
+    \\    float dkeep = min(u_dither, v_dither);
+    \\    if (dkeep < 0.999 && ditherHash(gl_FragCoord.xy) > dkeep) discard;
     \\    if (u_alpha_test > 0.5 && texture(u_albedo_tex, v_uv).a < u_alpha_cut) discard;
     \\    vec3 n = normalize(v_nrm);
     \\    if (!gl_FrontFacing) n = -n;
@@ -590,14 +594,16 @@ const fragment_src: [:0]const u8 =
 const depth_fragment_src: [:0]const u8 =
     \\#version 330 core
     \\in vec2 v_uv;
+    \\in float v_dither;
     \\uniform sampler2D u_albedo_tex;
     \\uniform float u_alpha_test;
     \\uniform float u_alpha_cut;
     \\uniform float u_dither;
-    \\float ditherHash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+    \\float ditherHash(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
     \\void main() {
     \\    // Leaf cards must cut out in the shadow pass too, or every hero tree casts a solid slab.
-    \\    if (u_dither < 0.999 && ditherHash(gl_FragCoord.xy) > u_dither) discard;
+    \\    float dkeep = min(u_dither, v_dither);
+    \\    if (dkeep < 0.999 && ditherHash(gl_FragCoord.xy) > dkeep) discard;
     \\    if (u_alpha_test > 0.5 && texture(u_albedo_tex, v_uv).a < u_alpha_cut) discard;
     \\}
 ;
@@ -644,10 +650,37 @@ const MAX_AGG_TREES: usize = 32;
 pub const HERO_TREE_LEVELS: usize = 4;
 /// Dither quantisation steps for the cross-fade. More steps is a smoother dissolve; each step that
 /// has a tree in it costs one draw call per mesh, and only ~20 trees are ever in the tier.
-pub const DITHER_STEPS: usize = 8;
 /// Metres of hysteresis on a band edge. A tree must move this far past its band before the level
 /// changes, so strafing past a boundary cannot flip it back and forth.
 pub const HERO_TREE_HYST: f32 = 1.5;
+
+/// Per-tree level memory for the hysteresis, keyed by world position rather than by scatter index:
+/// the props union is rebuilt (and reordered) every time a ring cell lands, and an index-keyed
+/// table handed every tree a stranger's level on that frame. Bounded linear probing; an entry not
+/// refreshed for HYST_STALE frames (the tree left the frustum or the ring) may be reused.
+const HYST_SLOTS: usize = 16384;
+const HYST_PROBE: usize = 16;
+const HYST_STALE: u32 = 600;
+const HystEntry = struct { key: u64 = 0, level: u8 = 255, stamp: u32 = 0 };
+const HystTable = struct { e: [HYST_SLOTS]HystEntry = @splat(.{}) };
+
+/// Which level a pass draws for a tree whose colour-pass level is `l` (see `mapLevel`).
+const LodMode = enum { main, reflection, shadow_near, shadow_far, shadow_same };
+
+/// Which colour pass `drawTrees` is serving. The half-res planar reflection draws one level coarser.
+pub const TreePass = enum { main, reflection };
+
+fn hystKey(x: f32, z: f32) u64 {
+    const qx: i32 = @intFromFloat(@round(x * 4.0));
+    const qz: i32 = @intFromFloat(@round(z * 4.0));
+    var h: u64 = (@as(u64, @as(u32, @bitCast(qx))) << 32) ^ @as(u64, @as(u32, @bitCast(qz)));
+    h ^= h >> 33;
+    h *%= 0xff51afd7ed558ccd;
+    h ^= h >> 33;
+    h *%= 0xc4ceb9fe1a85ec53;
+    h ^= h >> 33;
+    return if (h == 0) 1 else h;
+}
 
 /// View-frustum planes extracted from the view-projection matrix (Gribb-Hartmann), used to drop
 /// off-screen tree instances on the CPU. The GPU would clip them anyway, but it still runs the
@@ -798,8 +831,12 @@ pub const PropRenderer = struct {
     hero_tree_levels: usize = 0,
     /// Metres at which each level ends. Set from the level count when the last level loads.
     hero_tree_bands: [HERO_TREE_LEVELS]f32 = .{ HERO_TREE_DISTANCE, HERO_TREE_DISTANCE, HERO_TREE_DISTANCE, HERO_TREE_DISTANCE },
-    /// Half-width of the dissolve window either side of a band boundary.
-    hero_tree_fade: f32 = 1.0,
+    /// Half-width override of the dissolve window (0 = automatic distance-scaled 12% of band edge,
+    /// clamped to 2.5..10.0 m). Set via VOXEL_HERO_TREE_FADE for A/B testing.
+    hero_tree_fade: f32 = 0.0,
+    /// Bias shadow-cascade tree casters to coarser matched-silhouette LODs (cascade 0 shifts down
+    /// 1 level; cascade 1 draws solid L3 with zero alpha-test discard). VOXEL_TREE_SHADOW_LOD=0 A/B.
+    tree_shadow_lod: bool = true,
     hero_tree_leaf_tex: u32 = 0,
     hero_tree_leaf_size: [2]u32 = .{ 0, 0 },
     hero_tree_instances: [HERO_TREE_LEVELS]u32 = .{ 0, 0, 0, 0 },
@@ -808,9 +845,11 @@ pub const PropRenderer = struct {
     hero_tree_idx: [HERO_TREES]usize = undefined,
     hero_tree_props: [HERO_TREES]Prop = undefined,
     hero_tree_dist: [HERO_TREES]f32 = undefined,
-    /// Current chain level per scatter index, with hysteresis so a tree sitting on a band edge does
-    /// not flip between levels every frame while the camera moves.
-    hero_tree_level: [HERO_TREES]u8 = @splat(255),
+    /// Current chain level per tree, keyed by quantized world (x, z) (see `HystTable`). Heap, like
+    /// `hero_buckets`: 256 KB inline would overflow the stack when init returns by value in Debug.
+    hero_hyst: *HystTable = undefined,
+    /// Colour-pass frame counter, the clock for `HYST_STALE`.
+    hero_frame: u32 = 0,
     /// Trees past this distance are dropped on the CPU; fog has long since swallowed them.
     hero_tree_far: f32 = 260.0,
     /// VOXEL_HERO_TREE_PIN: draw every tree at one fixed level, dissolve off. The pair of captures
@@ -819,9 +858,9 @@ pub const PropRenderer = struct {
     /// Cumulative count of level changes, printed in the fps line. A stationary camera must hold at
     /// a handful (one per tree at most); a climb while standing still is the flip-flop bug back.
     hero_level_switches: usize = 0,
-    /// Per-frame (level, dither step) buckets, heap-allocated in init: 4 levels x 8 steps x 2048
-    /// props is ~1.6 MB, which overflows the stack when the renderer is returned by value in a Debug
-    /// build (it segfaulted in PropRenderer.init the moment the set grew past a few hundred KB).
+    /// Per-frame per-level instance lists, heap-allocated in init. Large per-frame scratch inline in
+    /// this struct overflows the stack when the renderer is returned by value in a Debug build (it
+    /// segfaulted in PropRenderer.init the moment the set grew past a few hundred KB).
     hero_buckets: *HeroBuckets = undefined,
     hero_tree_sel_valid: bool = false,
     hero_tree_sel_eye: Vec3 = Vec3.init(0, 0, 0),
@@ -832,6 +871,8 @@ pub const PropRenderer = struct {
     /// VOXEL_HERO_TREE_STATS=1 adds a per-second line with the trees actually drawn per level and
     /// the triangles they imply, so a band change can be costed from the log instead of guessed.
     hero_tree_stats: bool = false,
+    /// Main-pass tree counts saved before reflection/shadow passes overwrite `hero_buckets`.
+    last_main_counts: [HERO_TREE_LEVELS]usize = .{ 0, 0, 0, 0 },
     /// VOXEL_HERO_TREE_NEAR=1 prints the nearest few hero trees with coordinates after a selection,
     /// which is how a test pose gets put next to a real trunk instead of being guessed.
     hero_tree_near: bool = false,
@@ -883,6 +924,11 @@ pub const PropRenderer = struct {
         var self = PropRenderer{ .shader = shader, .depth_shader = depth_shader };
         self.hero_buckets = try alloc.create(HeroBuckets);
         self.hero_buckets.* = .{};
+        self.hero_hyst = alloc.create(HystTable) catch |err| {
+            alloc.destroy(self.hero_buckets);
+            return err;
+        };
+        self.hero_hyst.* = .{};
         errdefer self.deinit(alloc);
 
         // Moss maps (ADR 0058). Missing files are not fatal: the rock keeps its Poly Haven
@@ -972,6 +1018,7 @@ pub const PropRenderer = struct {
 
     pub fn deinit(self: *PropRenderer, alloc: std.mem.Allocator) void {
         alloc.destroy(self.hero_buckets);
+        alloc.destroy(self.hero_hyst);
         self.rocks.deinit(alloc);
         self.hero_rest.deinit(alloc);
         if (self.hero_mesh.vao != 0) destroyMesh(&self.hero_mesh);
@@ -1046,7 +1093,7 @@ pub const PropRenderer = struct {
         }
 
         var md = MeshData{};
-        errdefer md.deinit(alloc);
+        defer md.deinit(alloc); // uploadMesh copies to the GPU and keeps no reference
         try md.verts.ensureTotalCapacity(alloc, glb_mesh.verts.items.len);
         for (glb_mesh.verts.items) |v| {
             md.verts.appendAssumeCapacity(.{
@@ -1136,7 +1183,7 @@ pub const PropRenderer = struct {
         const pivot_y = (foliage_lo - lo_y) * scale;
 
         var bark_md = MeshData{};
-        errdefer bark_md.deinit(alloc);
+        defer bark_md.deinit(alloc); // uploadMesh keeps no reference (leaked per load before 15.39)
         try bark_md.verts.ensureTotalCapacity(alloc, bark_glb.verts.items.len);
         for (bark_glb.verts.items) |v| {
             const name = bark_glb.materialName(v.mat);
@@ -1153,7 +1200,7 @@ pub const PropRenderer = struct {
         try bark_md.idx.appendSlice(alloc, bark_glb.idx.items);
 
         var leaf_md = MeshData{};
-        errdefer leaf_md.deinit(alloc);
+        defer leaf_md.deinit(alloc);
         try leaf_md.verts.ensureTotalCapacity(alloc, leaf_glb.verts.items.len);
         for (leaf_glb.verts.items) |v| {
             const wind = windForVertex(true, v.pos[1], foliage_lo, hi_y, pivot_y);
@@ -1220,8 +1267,21 @@ pub const PropRenderer = struct {
         return self.hero_tree[level].bark_tris + self.hero_tree[level].leaf_tris;
     }
 
+    pub fn invalidateHeroSelection(self: *PropRenderer) void {
+        self.hero_tree_sel_valid = false;
+        self.hero_sel_valid = false;
+    }
+
+    /// Dissolve half-width for band edge `band`. Automatic mode scales with distance (12% of band,
+    /// clamped 2.5..10.0 m) so near trees don't stay double-drawn for long while mid/far swaps
+    /// dissolve smoothly over 5-12 m. An explicit `VOXEL_HERO_TREE_FADE` overrides this.
+    pub fn fadeHalfWidth(self: *const PropRenderer, band: f32) f32 {
+        if (self.hero_tree_fade > 0.0) return self.hero_tree_fade;
+        return std.math.clamp(band * 0.12, 2.5, 10.0);
+    }
+
     /// Bands for the levels that actually loaded. One level keeps the old single-cutoff behaviour,
-    /// two split at 16 m, three at 14 m / 24 m; a tree past the last band is procedural.
+    /// two split at 16 m, three at 14 m / 24 m; four use matched-silhouette L0..L3 at 28/58/105 m.
     pub fn updateHeroTreeBands(self: *PropRenderer) void {
         switch (self.hero_tree_levels) {
             0 => {},
@@ -1238,24 +1298,24 @@ pub const PropRenderer = struct {
                 self.hero_tree_bands[2] = self.hero_tree_distance;
             },
             else => {
-                // Deliberately generous: the best fidelity is kept as far out as the frame allows and
-                // the frustum/far culling pays for it (ADR 0061). The top edge is 55 m as of ADR 0075:
-                // measured at 4K, the spawn panorama drops from 61 to 50 fps there, while a pose
-                // standing among the trees pays nothing (2.88 M tris, 60.7 fps at a 70 m edge).
-                self.hero_tree_bands[0] = @min(55.0, self.hero_tree_distance);
-                self.hero_tree_bands[1] = @min(90.0, self.hero_tree_distance);
-                self.hero_tree_bands[2] = @min(135.0, self.hero_tree_distance);
+                // Matched-silhouette chain: L0 close-up (<28 m), leaner L1 across the panorama
+                // (28-58 m), L2 mid-far (58-105 m), solid matched-silhouette L3 beyond 105 m.
+                self.hero_tree_bands[0] = @min(28.0, self.hero_tree_distance);
+                self.hero_tree_bands[1] = @min(58.0, self.hero_tree_distance);
+                self.hero_tree_bands[2] = @min(105.0, self.hero_tree_distance);
                 self.hero_tree_bands[3] = self.hero_tree_distance;
             },
         }
         if (self.hero_tree_levels > 0) {
-            std.debug.print("hero tree bands: {d} level(s), {d:.0}/{d:.0}/{d:.0}/{d:.0} m, fade +/-{d:.1} m\n", .{
+            std.debug.print("hero tree bands: {d} level(s), {d:.0}/{d:.0}/{d:.0}/{d:.0} m, fade {d:.1}/{d:.1}/{d:.1} m\n", .{
                 self.hero_tree_levels,
                 self.hero_tree_bands[0],
                 self.hero_tree_bands[1],
                 self.hero_tree_bands[2],
                 self.hero_tree_bands[3],
-                self.hero_tree_fade,
+                self.fadeHalfWidth(self.hero_tree_bands[0]),
+                self.fadeHalfWidth(self.hero_tree_bands[1]),
+                self.fadeHalfWidth(self.hero_tree_bands[2]),
             });
         }
     }
@@ -1268,7 +1328,7 @@ pub const PropRenderer = struct {
         var counts: [HERO_TREE_LEVELS]usize = .{ 0, 0, 0, 0 };
         var tris: usize = 0;
         for (0..self.hero_tree_levels) |lvl| {
-            for (0..DITHER_STEPS) |step| counts[lvl] += self.hero_buckets.counts[lvl][step];
+            counts[lvl] = self.last_main_counts[lvl];
             tris += counts[lvl] * (self.hero_tree[lvl].bark_tris + self.hero_tree[lvl].leaf_tris);
         }
         const drawn = counts[0] + counts[1] + counts[2] + counts[3];
@@ -1360,12 +1420,35 @@ pub const PropRenderer = struct {
     /// permanently half-speckled.
     const HeroFade = struct { fine: usize, coarse: usize, fine_keep: f32 };
 
-    fn heroFadeFor(self: *PropRenderer, index: usize, d: f32) HeroFade {
+    fn hystFind(self: *PropRenderer, key: u64) ?*HystEntry {
+        const base: usize = @intCast(key & (HYST_SLOTS - 1));
+        for (0..HYST_PROBE) |i| {
+            const e = &self.hero_hyst.e[(base + i) & (HYST_SLOTS - 1)];
+            if (e.key == key) return e;
+        }
+        return null;
+    }
+
+    /// First empty or stale slot in the probe window, else the least recently refreshed one.
+    fn hystClaim(self: *PropRenderer, key: u64) *HystEntry {
+        const base: usize = @intCast(key & (HYST_SLOTS - 1));
+        var oldest = &self.hero_hyst.e[base];
+        for (0..HYST_PROBE) |i| {
+            const e = &self.hero_hyst.e[(base + i) & (HYST_SLOTS - 1)];
+            if (e.key == 0 or self.hero_frame -% e.stamp > HYST_STALE) return e;
+            if (self.hero_frame -% e.stamp > self.hero_frame -% oldest.stamp) oldest = e;
+        }
+        return oldest;
+    }
+
+    fn heroFadeFor(self: *PropRenderer, x: f32, z: f32, d: f32, update_hyst: bool) HeroFade {
         if (self.hero_tree_pin) |pin| {
             const lvl = @min(@as(usize, pin), self.hero_tree_levels - 1);
             return .{ .fine = lvl, .coarse = lvl, .fine_keep = 1.0 };
         }
-        var level: usize = if (index < self.hero_tree_level.len) self.hero_tree_level[index] else 255;
+        const key = hystKey(x, z);
+        const found = self.hystFind(key);
+        var level: usize = if (found) |e| e.level else 255;
         if (level == 255) {
             level = 0;
             while (level + 1 < self.hero_tree_levels and d >= self.hero_tree_bands[level]) : (level += 1) {}
@@ -1373,124 +1456,160 @@ pub const PropRenderer = struct {
             while (level + 1 < self.hero_tree_levels and d > self.hero_tree_bands[level] + HERO_TREE_HYST) : (level += 1) {}
             while (level > 0 and d < self.hero_tree_bands[level - 1] - HERO_TREE_HYST) : (level -= 1) {}
         }
-        if (index < self.hero_tree_level.len) {
-            if (self.hero_tree_level[index] != @as(u8, @intCast(level))) self.hero_level_switches += 1;
-            self.hero_tree_level[index] = @intCast(level);
+        if (update_hyst) {
+            const prev: u8 = if (found) |e| e.level else 255;
+            if (prev != @as(u8, @intCast(level))) self.hero_level_switches += 1;
+            const slot = found orelse self.hystClaim(key);
+            slot.* = .{ .key = key, .level = @intCast(level), .stamp = self.hero_frame };
         }
 
-        const span = self.hero_tree_fade + HERO_TREE_HYST;
         if (level + 1 < self.hero_tree_levels) {
             const b = self.hero_tree_bands[level];
-            if (d > b - self.hero_tree_fade) {
-                const t = std.math.clamp((d - (b - self.hero_tree_fade)) / span, 0.0, 1.0);
+            const fw = self.fadeHalfWidth(b);
+            const span = fw + HERO_TREE_HYST;
+            if (d > b - fw) {
+                const t = std.math.clamp((d - (b - fw)) / span, 0.0, 1.0);
                 return .{ .fine = level, .coarse = level + 1, .fine_keep = 1.0 - t };
             }
         }
         if (level > 0) {
             const b = self.hero_tree_bands[level - 1];
-            if (d < b + self.hero_tree_fade) {
-                const t = std.math.clamp((b + self.hero_tree_fade - d) / span, 0.0, 1.0);
+            const fw = self.fadeHalfWidth(b);
+            const span = fw + HERO_TREE_HYST;
+            if (d < b + fw) {
+                const t = std.math.clamp((b + fw - d) / span, 0.0, 1.0);
                 return .{ .fine = level - 1, .coarse = level, .fine_keep = t };
             }
         }
         return .{ .fine = level, .coarse = level, .fine_keep = 1.0 };
     }
 
-    /// Selected hero trees bucketed by (level, dither step). A tree inside a dissolve window
-    /// contributes to two levels with complementary coverage, so one level's pixels replace the
-    /// other's instead of both drawing over each other.
+    /// Selected hero trees bucketed by LOD level, carrying continuous per-instance dither coverage
+    /// in `Prop.tint` (read via `u_inst_dither = 1.0`). One instanced draw per LOD level with
+    /// smooth continuous Interleaved Gradient Noise dissolve instead of discrete dither steps.
     const HeroBuckets = struct {
-        props: [HERO_TREE_LEVELS][DITHER_STEPS][HERO_TREES]Prop = undefined,
-        counts: [HERO_TREE_LEVELS][DITHER_STEPS]usize = std.mem.zeroes([HERO_TREE_LEVELS][DITHER_STEPS]usize),
+        props: [HERO_TREE_LEVELS][HERO_TREES]Prop = undefined,
+        counts: [HERO_TREE_LEVELS]usize = std.mem.zeroes([HERO_TREE_LEVELS]usize),
 
         fn add(self: *HeroBuckets, level: usize, dither: f32, p: Prop) void {
-            const scaled = dither * @as(f32, DITHER_STEPS);
-            const step = std.math.clamp(@as(usize, @intFromFloat(scaled)), 0, DITHER_STEPS - 1);
-            const n = self.counts[level][step];
+            const n = self.counts[level];
             if (n >= HERO_TREES) return;
-            self.props[level][step][n] = p;
-            self.counts[level][step] = n + 1;
+            var q = p;
+            q.tint = dither;
+            self.props[level][n] = q;
+            self.counts[level] = n + 1;
         }
     };
 
-    fn fillHeroBuckets(self: *PropRenderer, eye: Vec3, frustum: *const Frustum) void {
+    /// Level a pass draws for a tree whose colour-pass level is `l`.
+    ///
+    /// - reflection: one coarser; the target is half resolution and wave-distorted.
+    /// - shadow_near: L0 trees cast as themselves. A coarser caster under a fine receiver is what
+    ///   produced the "hard dark wedges" on the lower cones that the old shadow comment warns
+    ///   about, and the near band is exactly where that is visible. Past the first band the chain
+    ///   shares one skeleton, so a one-level-coarser caster is a subset of the same cards.
+    /// - shadow_far: the solid level. The far cascade's texels are ~25 cm; leaf-card cutouts are
+    ///   below that and only cost alpha-tested fill.
+    fn mapLevel(self: *const PropRenderer, mode: LodMode, l: usize) usize {
+        const last = self.hero_tree_levels - 1;
+        return switch (mode) {
+            .main, .shadow_same => l,
+            .reflection => @min(l + 1, last),
+            .shadow_near => if (l == 0) 0 else @min(l + 1, last),
+            .shadow_far => last,
+        };
+    }
+
+    fn fillHeroBuckets(self: *PropRenderer, eye: Vec3, frustum: *const Frustum, mode: LodMode) void {
         self.hero_buckets.counts = std.mem.zeroes(@TypeOf(self.hero_buckets.counts));
+        const update_hyst = mode == .main;
+        if (update_hyst) self.hero_frame +%= 1;
         for (0..self.hero_tree_count) |k| {
             const p = self.hero_tree_props[k];
             const dx = p.pos[0] - eye.x;
             const dz = p.pos[2] - eye.z;
             const d = @sqrt(dx * dx + dz * dz);
             // Fog has swallowed anything past hero_tree_far, and anything outside the view frustum
-            // costs vertex work for pixels nobody sees. Both are cheap CPU rejects.
+            // costs vertex work for pixels nobody sees. Both are cheap CPU rejects. In a shadow
+            // pass the frustum is the light's: a tree behind the camera still casts.
             if (d > self.hero_tree_far) continue;
             const centre = Vec3.init(p.pos[0], p.pos[1] + 3.2 * p.scale, p.pos[2]);
             if (!frustum.contains(centre, 4.5 * p.scale)) continue;
-            self.hero_tree_dist[k] = d;
-            const f = self.heroFadeFor(self.hero_tree_idx[k], d);
-            if (f.fine_keep >= 1.0 or f.fine == f.coarse) {
-                self.hero_buckets.add(f.fine, 1.0, p);
+            if (update_hyst) self.hero_tree_dist[k] = d;
+            const f = self.heroFadeFor(p.pos[0], p.pos[2], d, update_hyst);
+            const fine = self.mapLevel(mode, f.fine);
+            const coarse = self.mapLevel(mode, f.coarse);
+            if (f.fine_keep >= 0.999) {
+                self.hero_buckets.add(fine, 1.0, p);
+            } else if (fine == coarse) {
+                self.hero_buckets.add(coarse, 1.0, p);
             } else {
-                // The coarser level is always drawn whole and the finer one dithers out on top of
-                // it. Complementary coverage looked like a translucent tree: the two levels are
-                // different meshes, so the pixels one level discards are not the pixels the other
-                // one covers, and the sky came through the gaps.
-                self.hero_buckets.add(f.coarse, 1.0, p);
-                if (f.fine_keep > 0.0) self.hero_buckets.add(f.fine, f.fine_keep, p);
+                // Coarser level drawn whole, finer level dissolving on top of it. Complementary
+                // coverage (fine 1-u, coarse u) shows sky through the gaps, because two levels
+                // are different meshes. The same dissolve runs in the shadow passes, so a shadow
+                // does not pop where its tree dissolves.
+                self.hero_buckets.add(coarse, 1.0, p);
+                if (f.fine_keep > 0.001) self.hero_buckets.add(fine, f.fine_keep, p);
             }
         }
     }
 
-    /// Draws the hero tier with the prop shader `begin()` already bound. Bark goes through the
-    /// palette; leaves sample the atlas with the alpha test on. Each (level, dither step) bucket is
-    /// one instanced draw, and the dither makes the boundary a dissolve rather than a switch.
-    fn drawHeroTrees(self: *PropRenderer, view_projection: Mat4, eye: Vec3) void {
-        if (!self.hero_tree_ready or self.hero_tree_count == 0) return;
-        const frustum = Frustum.fromMatrix(&view_projection.m);
-        self.fillHeroBuckets(eye, &frustum);
+    /// One instanced draw per level; the per-instance dither travels in `Prop.tint` and the
+    /// vertex shader reads it there while `u_inst_dither` is set (hero tint is pinned neutral).
+    fn drawHeroBuckets(self: *PropRenderer, shader: *Shader) void {
         const buckets = self.hero_buckets;
         const leaf_ready = self.hero_tree_leaf_tex != 0;
         if (leaf_ready) {
-            self.shader.setInt("u_albedo_tex", 3);
+            shader.setInt("u_albedo_tex", 3);
             gl.ActiveTexture(gl.TEXTURE3);
             gl.BindTexture(gl.TEXTURE_2D, self.hero_tree_leaf_tex);
         }
+        shader.setFloat("u_dither", 1.0);
+        shader.setFloat("u_inst_dither", 1.0);
         for (0..self.hero_tree_levels) |lvl| {
             const meshes = &self.hero_tree[lvl];
             if (meshes.bark.vao == 0) continue;
-            for (0..DITHER_STEPS) |step| {
-                const n = buckets.counts[lvl][step];
-                if (n == 0) continue;
-                const dither = @as(f32, @floatFromInt(step + 1)) / @as(f32, DITHER_STEPS);
-                gl.BindBuffer(gl.ARRAY_BUFFER, self.hero_tree_instances[lvl]);
-                gl.BufferData(gl.ARRAY_BUFFER, @intCast(n * @sizeOf(Prop)), &buckets.props[lvl][step], gl.STATIC_DRAW);
-                self.shader.setFloat("u_dither", dither);
-                self.shader.setFloat("u_albedo_on", 0.0);
-                gl.BindVertexArray(meshes.bark.vao);
-                gl.DrawElementsInstanced(gl.TRIANGLES, @intCast(meshes.bark.index_count), gl.UNSIGNED_INT, 0, @intCast(n));
-                if (leaf_ready and meshes.leaf.vao != 0) {
-                    self.shader.setFloat("u_albedo_on", 1.0);
-                    self.shader.setFloat("u_alpha_test", 1.0);
-                    self.shader.setFloat("u_alpha_cut", 0.5);
-                    gl.BindVertexArray(meshes.leaf.vao);
-                    gl.DrawElementsInstanced(gl.TRIANGLES, @intCast(meshes.leaf.index_count), gl.UNSIGNED_INT, 0, @intCast(n));
-                    self.shader.setFloat("u_albedo_on", 0.0);
-                    self.shader.setFloat("u_alpha_test", 0.0);
-                }
+            const n = buckets.counts[lvl];
+            if (n == 0) continue;
+            gl.BindBuffer(gl.ARRAY_BUFFER, self.hero_tree_instances[lvl]);
+            gl.BufferData(gl.ARRAY_BUFFER, @intCast(n * @sizeOf(Prop)), &buckets.props[lvl], gl.STREAM_DRAW);
+            shader.setFloat("u_albedo_on", 0.0);
+            shader.setFloat("u_alpha_test", 0.0);
+            gl.BindVertexArray(meshes.bark.vao);
+            gl.DrawElementsInstanced(gl.TRIANGLES, @intCast(meshes.bark.index_count), gl.UNSIGNED_INT, 0, @intCast(n));
+            if (leaf_ready and meshes.leaf.vao != 0) {
+                shader.setFloat("u_albedo_on", 1.0);
+                shader.setFloat("u_alpha_test", 1.0);
+                shader.setFloat("u_alpha_cut", 0.5);
+                gl.BindVertexArray(meshes.leaf.vao);
+                gl.DrawElementsInstanced(gl.TRIANGLES, @intCast(meshes.leaf.index_count), gl.UNSIGNED_INT, 0, @intCast(n));
+                shader.setFloat("u_albedo_on", 0.0);
+                shader.setFloat("u_alpha_test", 0.0);
             }
         }
-        self.shader.setFloat("u_dither", 1.0);
+        gl.BindVertexArray(0);
+        shader.setFloat("u_inst_dither", 0.0);
+        shader.setFloat("u_dither", 1.0);
     }
 
-    /// Shadow pass for the hero tier, same buckets and the same dissolve. The depth fragment shader
-    /// runs the alpha test and the dither discard, so the cards cast a canopy shadow and a fading
-    /// tree does not cast a solid one.
-    fn drawHeroTreesDepth(self: *PropRenderer, view_projection: Mat4, time: f32, eye: Vec3) void {
+    /// Draws the hero tier with the prop shader `begin()` already bound.
+    fn drawHeroTrees(self: *PropRenderer, view_projection: Mat4, eye: Vec3, pass: TreePass) void {
         if (!self.hero_tree_ready or self.hero_tree_count == 0) return;
-        // The frustum here is the light's, not the camera's: a tree behind the camera still casts
-        // into the shadow map, a tree outside the light frustum does not.
         const frustum = Frustum.fromMatrix(&view_projection.m);
-        self.fillHeroBuckets(eye, &frustum);
-        const buckets = self.hero_buckets;
+        self.fillHeroBuckets(eye, &frustum, if (pass == .main) .main else .reflection);
+        if (pass == .main) self.last_main_counts = self.hero_buckets.counts;
+        self.drawHeroBuckets(&self.shader);
+    }
+
+    /// Shadow pass for the hero tier (cascade 0 near, 1 far). `tree_shadow_lod` off, or a pinned
+    /// level, casts exactly what the colour pass draws.
+    fn drawHeroTreesDepth(self: *PropRenderer, view_projection: Mat4, time: f32, eye: Vec3, cascade: usize) void {
+        if (!self.hero_tree_ready or self.hero_tree_count == 0) return;
+        const frustum = Frustum.fromMatrix(&view_projection.m);
+        const mode: LodMode = if (!self.tree_shadow_lod or self.hero_tree_pin != null)
+            .shadow_same
+        else if (cascade == 0) .shadow_near else .shadow_far;
+        self.fillHeroBuckets(eye, &frustum, mode);
         self.depth_shader.use();
         self.depth_shader.setMat4("u_view_proj", view_projection.m);
         self.depth_shader.setFloat("u_time", time);
@@ -1501,35 +1620,7 @@ pub const PropRenderer = struct {
         gl.DepthMask(gl.TRUE);
         gl.Disable(gl.BLEND);
         gl.Disable(gl.CULL_FACE);
-        const leaf_ready = self.hero_tree_leaf_tex != 0;
-        if (leaf_ready) {
-            self.depth_shader.setInt("u_albedo_tex", 3);
-            gl.ActiveTexture(gl.TEXTURE3);
-            gl.BindTexture(gl.TEXTURE_2D, self.hero_tree_leaf_tex);
-        }
-        for (0..self.hero_tree_levels) |lvl| {
-            const meshes = &self.hero_tree[lvl];
-            if (meshes.bark.vao == 0) continue;
-            for (0..DITHER_STEPS) |step| {
-                const n = buckets.counts[lvl][step];
-                if (n == 0) continue;
-                const dither = @as(f32, @floatFromInt(step + 1)) / @as(f32, DITHER_STEPS);
-                gl.BindBuffer(gl.ARRAY_BUFFER, self.hero_tree_instances[lvl]);
-                gl.BufferData(gl.ARRAY_BUFFER, @intCast(n * @sizeOf(Prop)), &buckets.props[lvl][step], gl.STATIC_DRAW);
-                self.depth_shader.setFloat("u_dither", dither);
-                self.depth_shader.setFloat("u_alpha_test", 0.0);
-                gl.BindVertexArray(meshes.bark.vao);
-                gl.DrawElementsInstanced(gl.TRIANGLES, @intCast(meshes.bark.index_count), gl.UNSIGNED_INT, 0, @intCast(n));
-                if (leaf_ready and meshes.leaf.vao != 0) {
-                    self.depth_shader.setFloat("u_alpha_test", 1.0);
-                    self.depth_shader.setFloat("u_alpha_cut", 0.5);
-                    gl.BindVertexArray(meshes.leaf.vao);
-                    gl.DrawElementsInstanced(gl.TRIANGLES, @intCast(meshes.leaf.index_count), gl.UNSIGNED_INT, 0, @intCast(n));
-                    self.depth_shader.setFloat("u_alpha_test", 0.0);
-                }
-            }
-        }
-        self.depth_shader.setFloat("u_dither", 1.0);
+        self.drawHeroBuckets(&self.depth_shader);
     }
 
     /// Imported near-rocks. The full-resolution Poly Haven rock is 3,304 triangles, so the budget is
@@ -1715,14 +1806,11 @@ pub const PropRenderer = struct {
         gl.BufferData(gl.ARRAY_BUFFER, @intCast(props.len * @sizeOf(Prop)), props.ptr, gl.STATIC_DRAW);
     }
 
-    /// Shadow pass: cast the highest-detail tree mesh. Using the mid LOD here while the camera
-    /// draws LOD0 made every near tree shadow itself against a different canopy silhouette, which
-    /// showed up as hard dark wedges on the lower cones. The extra triangles are trivial next to
-    /// a wrong self-shadow.
-    pub fn drawTreesDepth(self: *PropRenderer, view_projection: Mat4, time: f32, trees: []const Prop, eye: Vec3) void {
+    /// Shadow pass for the hero chain. `cascade` picks the caster level policy (`mapLevel`): the
+    /// near cascade keeps L0 trees on L0 so a near canopy shadows itself with its own cards.
+    pub fn drawTreesDepth(self: *PropRenderer, view_projection: Mat4, time: f32, trees: []const Prop, eye: Vec3, cascade: usize) void {
         if (trees.len == 0) return;
-        // Same geometry as the colour pass: hero levels with the same dissolve and alpha test.
-        self.drawHeroTreesDepth(view_projection, time, eye);
+        self.drawHeroTreesDepth(view_projection, time, eye, cascade);
     }
 
     pub fn drawRocksDepth(self: *PropRenderer, view_projection: Mat4, time: f32, eye: Vec3) void {
@@ -1762,8 +1850,7 @@ pub const PropRenderer = struct {
         gl.DrawElementsInstanced(gl.TRIANGLES, @intCast(mesh.index_count), gl.UNSIGNED_INT, 0, @intCast(count));
     }
 
-    /// Partitions near trees by projected screen size with hysteresis and draws each LOD with one
-    /// instanced call, one per (level, dither step) bucket.
+    /// Draws the whole tree population on the hero chain, one instanced call per level.
     pub fn drawTrees(
         self: *PropRenderer,
         view_projection: Mat4,
@@ -1780,13 +1867,16 @@ pub const PropRenderer = struct {
         time: f32,
         shadow: *ShadowRenderer,
         trees: []const Prop,
+        pass: TreePass,
     ) void {
         if (trees.len == 0) return;
-        self.updateHeroTreeSelection(trees, eye);
+        // The reflection camera is mirrored below the water; selecting around it would re-sort the
+        // hero set every frame. The colour pass owns the selection.
+        if (pass == .main) self.updateHeroTreeSelection(trees, eye);
         self.begin(view_projection, eye, sun_dir, sun_colour, ambient_sky, ambient_ground, fog_colour, fog_sun, fog_density, fog_height, fog_base, time, shadow);
         // Every tree is hero geometry (ADR 0061). There is no procedural
         // tier left: the chain's bands pick the level and dissolve across their boundaries.
-        self.drawHeroTrees(view_projection, eye);
+        self.drawHeroTrees(view_projection, eye, pass);
     }
 
 
@@ -1830,7 +1920,7 @@ pub const PropRenderer = struct {
         }
 
         var md = MeshData{};
-        errdefer md.deinit(alloc);
+        defer md.deinit(alloc); // uploadMesh copies to the GPU and keeps no reference
         try md.verts.ensureTotalCapacity(alloc, glb_mesh.verts.items.len);
         for (glb_mesh.verts.items) |v| {
             md.verts.appendAssumeCapacity(.{
@@ -2081,6 +2171,7 @@ pub const PropRenderer = struct {
         self.shader.setFloat("u_alpha_test", 0.0);
         self.shader.setFloat("u_alpha_cut", 0.5);
         self.shader.setFloat("u_dither", 1.0);
+        self.shader.setFloat("u_inst_dither", 0.0);
         self.shader.setFloat("u_arm_rough_scale", self.arm_rough_scale);
         self.shader.setFloat("u_arm_rough_bias", self.arm_rough_bias);
         self.shader.setFloat("u_spec_strength", self.spec_strength);

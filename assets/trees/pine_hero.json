@@ -4,14 +4,17 @@
   "radial": 6,
   "smooth": 1,
   "res": 1,
-  "leaf_density": 190.0,
-  "leaf_scale": 0.68,
+  "leaf_density": 155.0,
+  "leaf_scale": 0.72,
   "dims": [
-    9.417,
-    8.883,
-    15.442
+    6.849,
+    6.759,
+    15.247
   ],
-  "bark_tris": 39056,
-  "leaf_tris": 20330,
-  "total_tris": 59386
+  "bark_tris": 19703,
+  "leaf_tris": 16624,
+  "total_tris": 36327,
+  "lod": 0,
+  "bark_ratio": 0.55,
+  "leaf_keep": 1.0
 }

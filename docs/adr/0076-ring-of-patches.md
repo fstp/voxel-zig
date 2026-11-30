@@ -87,3 +87,43 @@ cut measured identical (46.0 either way) and was dropped.
 - **Rebuild the centre patch in place instead of double buffering**: shows a half-built mesh.
 - **5x5 ring**: 25 patches, ~3.3 M vertices, and the outer ring is beyond the fog where nothing can
   be seen; 3x3 already reaches past the fog distance at ground level.
+
+## 15.39 - follow-ups: missing ground, hitches, edits
+
+**Missing ground.** RenderDoc (`ground_glitch_frame772.rdc`) showed the neighbour slots' index
+buffers ending at 288,000 indices, zeros after that, so whole areas of ground were never drawn. The
+causes, all fixed:
+
+- The per-frame slice budget assumed one index per vertex; a quad mesh has ~4.75. Slices are now
+  12,000 vertices and 60,000 indices per frame (~720 KB), with `slotFits` growing the buffer before
+  slicing a dense patch, and a cell is published only once every chunk is meshed *and* 100 % of both
+  buffers is uploaded (`patch_ring.uploadComplete`).
+- `uploadSlotSlice` bound `ELEMENT_ARRAY_BUFFER` with whatever VAO was current, which rebinds that
+  VAO's index buffer; it now unbinds the VAO first.
+- The blade pipeline cleared `next_verts`/`next_idx` while a ring build was using them.
+- Ring bookkeeping moved to `src/world/patch_ring.zig` with tests: base alignment, no zombie
+  `.building` cells after an eviction, `.stale` cells keep drawing until their rebuild lands.
+
+**Edits.** An edited cell rebuilds into `DcRenderer.STAGING_SLOT` (a tenth slot) while its old mesh
+stays drawn, then swaps in on the same frame as its sea tile (edit-aware `dc_world.waterDepthAt`),
+AO and props. The grass cells under the sphere regenerate through the blade job pipeline
+(`Stream.invalidateNear`) and keep their old blades until the new ones land, so a carved shoreline
+floods with no blades left standing in the pit. `edits` reserves headroom so a blade job reading
+`edits.items` never sees a reallocation; the props job takes its own copy.
+
+**Hitches at the boundary.** The finish work that used to land on the publish frame (sea tile, AO,
+props 5.2-6.0 ms, union) is spread over separate frames, the props scatter runs on the Io pool and
+is polled, the chunk meshing has a wall-clock budget per frame (`VOXEL_RING_MESH_MS`, default 3)
+and runs after the swap. Blade blockers come from the props union. ADR 0077 covers the driver-side
+stalls found on the way.
+
+**Per-slot frustum culling** (`VOXEL_RING_CULL=0` to disable): 9/9 -> 6/9 slots at the spawn
+panorama; terrain 1.38 -> 1.24 ms, water 0.58 -> 0.39 ms GPU.
+
+**Result** at the 4K spawn panorama, free-running, with ADR 0078's tree chain: 62.6 fps / 15.97 ms
+(46.0 fps / 22.6 ms when this ADR was accepted). Flight across two boundaries: worst frame
+15.0-17.6 ms in boundary seconds against 11.6-15.5 ms elsewhere; exactly 3 `ring: patch` per
+256 m; no `swap breakdown` line.
+
+**Still open:** water tiles have no LOD; an edit on a cell border re-meshes up to four patches;
+`VOXEL_RING=0` (the single-patch path) was removed rather than kept as a fallback.

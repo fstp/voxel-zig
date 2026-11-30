@@ -46,6 +46,7 @@ pub const gl = @import("gfx/gl.zig");
 
 pub const gfx = struct {
     pub const Window = @import("gfx/window.zig").Window;
+    pub const PresentClock = @import("gfx/window.zig").PresentClock;
     pub const Shader = @import("gfx/shader.zig").Shader;
     pub const SkyRenderer = @import("gfx/sky_renderer.zig").SkyRenderer;
     pub const SkyModel = @import("gfx/sky_model.zig").SkyModel;

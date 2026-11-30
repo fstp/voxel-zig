@@ -43,6 +43,9 @@ pub const Part = struct {
     skipped: bool = false,
     wanted: bool = false,
     live: bool = false,
+    /// An edit changed the ground under the cell: regenerate it. It keeps drawing its old blades
+    /// until the new ones land, so a carve never flashes bald ground.
+    stale: bool = false,
 
     pub fn key(self: *const Part) u64 {
         const x: u64 = @bitCast(@as(i64, self.cx));
@@ -66,9 +69,14 @@ pub const Job = struct {
     cz: i32,
     blades: std.ArrayList(Blade) = .empty,
     failed: bool = false,
+    /// Set by the worker as its last write. `takeJob` polls it, so a dense cell that takes longer
+    /// than a frame is picked up a frame later instead of the main thread blocking in `await`
+    /// (13-19 ms frames on the 15.39 flight).
+    done: std.atomic.Value(bool) = .init(false),
 };
 
 fn jobMain(job: *Job, edits: []const Edit, cx: i32, cz: i32, blockers: ?*const BlockerIndex) void {
+    defer job.done.store(true, .release);
     scatter.buildBladesCell(std.heap.page_allocator, edits, cx, cz, &job.blades, blockers) catch {
         job.failed = true;
     };
@@ -115,6 +123,8 @@ pub const Stream = struct {
     blockers_active: usize = 0,
     /// Slot the in-flight job captured; `setBlockers` must not free it.
     job_blockers: usize = 0,
+    /// The in-flight job's cell was invalidated after the job read the edits: drop its result.
+    job_outdated: bool = false,
 
     pub fn init(alloc: std.mem.Allocator, capacity: usize) !Stream {
         var self = Stream{ .capacity = capacity };
@@ -266,7 +276,8 @@ pub const Stream = struct {
     /// The first cell that still needs building, skipping the one an in-flight job owns.
     pub fn nextMissing(self: *Stream) ?*Part {
         for (self.parts.items) |*p| {
-            if (!p.wanted or p.live or p.built or p.skipped) continue;
+            if (!p.wanted or p.skipped) continue;
+            if (!p.stale and (p.live or p.built)) continue;
             if (self.job_ptr) |j| {
                 if (j.cx == p.cx and j.cz == p.cz) continue;
             }
@@ -312,6 +323,7 @@ pub const Stream = struct {
         if (self.skipped_cells > 0) _ = self.retrySkipped(alloc, uploads, 2) catch {};
 
         const job = self.job_ptr orelse return false;
+        if (!job.done.load(.acquire)) return false;
         if (self.job) |*f| f.await(io);
         self.last_job_ms_ns = now - self.job_started_ns;
         self.last_wait_ms = @as(f32, @floatFromInt(now - self.timer_start_ns)) / 1e6;
@@ -321,9 +333,23 @@ pub const Stream = struct {
         if (job.failed) return error.JobFailed;
 
         // The cell may have been dropped by a newer patch while the job ran.
+        const outdated = self.job_outdated;
+        self.job_outdated = false;
         for (self.parts.items) |*p| {
             if (p.cx != job.cx or p.cz != job.cz) continue;
-            if (!p.wanted or p.built) break;
+            if (!p.wanted or (p.built and !p.stale)) break;
+            // Generated from edits older than the cell's latest invalidation: the next job redoes it.
+            if (outdated) break;
+            const was_live = p.live;
+            if (p.stale) {
+                // Rebuild after an edit: release the old range and keep the cell out of `compact`
+                // while it is placed again.
+                if (p.has_slot) self.freeSlot(p.slot);
+                p.has_slot = false;
+                p.blades.clearRetainingCapacity();
+                p.live = false;
+                p.stale = false;
+            }
             try p.blades.appendSlice(alloc, job.blades.items);
             const need = self.allocSlot(p.blades.items.len) orelse blk: {
                 // Full: repack the live ranges once (the caller re-uploads them) and retry. If it
@@ -342,12 +368,44 @@ pub const Stream = struct {
             p.slot = need;
             p.has_slot = true;
             p.built = true;
+            p.live = was_live;
             self.built_total += 1;
             self.last_landed = p.blades.items.len;
             try uploads.append(alloc, .{ .offset = need.start, .blades = p.blades.items });
             break;
         }
         return true;
+    }
+
+    /// Marks every built cell whose 32 m square comes within `radius` of (x, z) for regeneration.
+    /// Returns how many were marked. Drive the rebuild with `takeJob`/`startJob` even when no
+    /// patch move is pending (see `staleCount`).
+    pub fn invalidateNear(self: *Stream, x: f32, z: f32, radius: f32) usize {
+        var n: usize = 0;
+        for (self.parts.items) |*p| {
+            if (!p.built or p.skipped) continue;
+            const x0 = @as(f32, @floatFromInt(p.cx)) * scatter.CELL_M;
+            const z0 = @as(f32, @floatFromInt(p.cz)) * scatter.CELL_M;
+            if (x + radius < x0 or x - radius > x0 + scatter.CELL_M) continue;
+            if (z + radius < z0 or z - radius > z0 + scatter.CELL_M) continue;
+            p.stale = true;
+            n += 1;
+        }
+        // A job already running read the edits before this one.
+        if (self.job_ptr) |j| {
+            for (self.parts.items) |p| {
+                if (p.cx == j.cx and p.cz == j.cz and p.stale) self.job_outdated = true;
+            }
+        }
+        return n;
+    }
+
+    pub fn staleCount(self: *const Stream) usize {
+        var n: usize = 0;
+        for (self.parts.items) |p| {
+            if (p.stale and p.wanted) n += 1;
+        }
+        return n;
     }
 
     fn warnFull(self: *Stream) void {
@@ -419,6 +477,10 @@ pub const Stream = struct {
         for (self.parts.items) |*p| {
             if (built >= budget) break;
             if (!p.wanted or p.live or p.built or p.skipped) continue;
+            // The cell an in-flight job owns lands through takeJob.
+            if (self.job_ptr) |j| {
+                if (j.cx == p.cx and j.cz == p.cz) continue;
+            }
             // A retried build replaces the cell's blades; buildBladesCell appends, and callers that
             // build whole patches in one list rely on that.
             p.blades.clearRetainingCapacity();
@@ -706,7 +768,8 @@ test "a cell built by a worker job can be dropped by the next patch" {
     // Four cells; the first one lands through the worker job, the rest through step().
     s.begin(0, 0, 2, 32.0, 32.0);
     try std.testing.expect(try s.startJob(io, &job, &.{}));
-    _ = try s.takeJob(alloc, io, &uploads, 0);
+    // takeJob polls (never blocks a frame); spin until the worker has finished.
+    while (!try s.takeJob(alloc, io, &uploads, 0)) {}
     var done = false;
     while (!done) done = try s.step(alloc, &.{}, 1, &uploads);
     _ = s.commit(alloc);
@@ -758,4 +821,52 @@ test "a cell skipped for lack of room is recovered when a slot frees" {
     try std.testing.expect(s.parts.items[0].has_slot);
     try std.testing.expectEqual(@as(usize, 1), uploads.items.len);
     std.debug.print("stream: skipped cell recovered into a freed range\n", .{});
+}
+
+test "an edit regenerates the cells under it and keeps them drawn meanwhile" {
+    const alloc = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var s = try Stream.init(alloc, 4_000_000);
+    defer s.deinit(alloc);
+    var uploads: std.ArrayList(Upload) = .empty;
+    defer uploads.deinit(alloc);
+
+    s.begin(0, 0, 2, 32.0, 32.0);
+    var done = false;
+    while (!done) done = try s.step(alloc, &.{}, 4, &uploads);
+    _ = s.commit(alloc);
+    const live_before = s.liveCount();
+    try std.testing.expect(live_before > 0);
+
+    // A 3 m sphere in the middle of cell (0,0) touches only that cell.
+    try std.testing.expectEqual(@as(usize, 1), s.invalidateNear(16.0, 16.0, 3.0));
+    try std.testing.expectEqual(@as(usize, 1), s.staleCount());
+    const p0 = s.find(0, 0).?;
+    try std.testing.expect(p0.live); // still drawn while it rebuilds
+
+    var job = Job{ .cx = 0, .cz = 0 };
+    try std.testing.expect(try s.startJob(io, &job, &.{}));
+    try std.testing.expectEqual(@as(i32, 0), job.cx);
+    try std.testing.expectEqual(@as(i32, 0), job.cz);
+    while (!try s.takeJob(alloc, io, &uploads, 0)) {}
+    const p1 = s.find(0, 0).?;
+    try std.testing.expect(!p1.stale);
+    try std.testing.expect(p1.live and p1.has_slot and p1.built);
+    try std.testing.expectEqual(@as(usize, 0), s.staleCount());
+    try std.testing.expectEqual(live_before, s.liveCount());
+
+    // An invalidation that arrives while the cell's job runs discards that job's result.
+    _ = s.invalidateNear(16.0, 16.0, 3.0);
+    try std.testing.expect(try s.startJob(io, &job, &.{}));
+    _ = s.invalidateNear(16.0, 16.0, 3.0);
+    try std.testing.expect(s.job_outdated);
+    while (!try s.takeJob(alloc, io, &uploads, 0)) {}
+    try std.testing.expect(s.find(0, 0).?.stale);
+    try std.testing.expect(try s.startJob(io, &job, &.{}));
+    while (!try s.takeJob(alloc, io, &uploads, 0)) {}
+    try std.testing.expect(!s.find(0, 0).?.stale);
+    std.debug.print("stream: edited cell regenerated in place\n", .{});
 }

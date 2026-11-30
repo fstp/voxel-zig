@@ -29,11 +29,13 @@ swap reads as a tree changing species. The defaults give 9.42 m wide at 15.44 m 
 
 import argparse
 import json
+import math
 import os
 import sys
 
 import bmesh
 import bpy
+from mathutils import Vector
 
 ADDON = "bl_ext.user_default.modular_tree"
 
@@ -74,6 +76,9 @@ def parse_args():
     # Solid leaf clumps instead of alpha cards: no texture, no alpha test, and the geometry
     # can be merged into the far aggregate like any other opaque mesh. For L3 only.
     p.add_argument("--leaf-solid", action="store_true")
+    # Derive all four matched-silhouette LODs (L0, L1, L2, L3) from ONE single master tree build
+    # so adjacent LODs share the exact same trunk, branch skeleton, and canopy volume.
+    p.add_argument("--derive-chain", action="store_true")
     return p.parse_args(argv)
 
 
@@ -251,6 +256,196 @@ def export_single(ob, path):
     )
 
 
+def decimate_bark_mesh(bark_me, bark_mat, ratio, weld_dist, name, up_axis, ref_lo, ref_hi):
+    """Clone bark_me, collapse fine twig detail by distance welding + decimation, and preserve exact height."""
+    bm = bmesh.new()
+    bm.from_mesh(bark_me)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=weld_dist)
+    bmesh.ops.dissolve_degenerate(bm, dist=1e-4, edges=bm.edges)
+    # Remove any loose verts/edges left by collapsing thin twigs.
+    loose_v = [v for v in bm.verts if not v.link_faces]
+    if loose_v:
+        bmesh.ops.delete(bm, geom=loose_v, context="VERTS")
+    clean_me = bpy.data.meshes.new(name + "_src")
+    bm.to_mesh(clean_me)
+    bm.free()
+    clean_me.materials.append(bark_mat)
+
+    if ratio < 0.999 and len(clean_me.polygons) > 64:
+        tmp_ob = bpy.data.objects.new(name + "_tmp", clean_me)
+        bpy.context.scene.collection.objects.link(tmp_ob)
+        mod = tmp_ob.modifiers.new("lod_decimate", "DECIMATE")
+        mod.decimate_type = "COLLAPSE"
+        mod.ratio = ratio
+        bpy.context.view_layer.update()
+        dg = bpy.context.evaluated_depsgraph_get()
+        oe = tmp_ob.evaluated_get(dg)
+        ev = oe.to_mesh()
+        out_bm = bmesh.new()
+        out_bm.from_mesh(ev)
+        oe.to_mesh_clear()
+        bpy.data.objects.remove(tmp_ob, do_unlink=True)
+        bpy.data.meshes.remove(clean_me)
+    else:
+        out_bm = bmesh.new()
+        out_bm.from_mesh(clean_me)
+        bpy.data.meshes.remove(clean_me)
+
+    if len(out_bm.faces) > 0:
+        bmesh.ops.recalc_face_normals(out_bm, faces=out_bm.faces)
+    # Preserve exact base and tip height so loadHeroTreeLevel scales every LOD identically.
+    if len(out_bm.verts) > 0:
+        lo = min(v.co[up_axis] for v in out_bm.verts)
+        hi = max(v.co[up_axis] for v in out_bm.verts)
+        span = hi - lo
+        ref_span = ref_hi - ref_lo
+        if span > 1e-4 and ref_span > 1e-4:
+            s = ref_span / span
+            for v in out_bm.verts:
+                v.co[up_axis] = ref_lo + (v.co[up_axis] - lo) * s
+
+    out_me = bpy.data.meshes.new(name)
+    out_bm.to_mesh(out_me)
+    out_bm.free()
+    out_me.materials.clear()
+    out_me.materials.append(bark_mat)
+    out_me.update()
+    out_me.calc_loop_triangles()
+    return out_me
+
+
+def subsample_leaf_cards(leaves_me, leaf_mat, keep_ratio, card_scale, up_axis, name):
+    """Deterministically keep keep_ratio of L0's leaf cards uniformly across height & azimuth,
+    scaling each kept card around its own centroid to maintain canopy coverage."""
+    bm = bmesh.new()
+    bm.from_mesh(leaves_me)
+    bm.faces.ensure_lookup_table()
+    ha = 0 if up_axis != 0 else 1
+    hb = 1 if up_axis == 2 else 2
+
+    cards = []
+    for f in bm.faces:
+        c = f.calc_center_median()
+        h = c[up_axis]
+        ang = math.atan2(c[hb], c[ha])
+        cards.append((int(math.floor(h / 0.45)), ang, f))
+    cards.sort(key=lambda t: (t[0], t[1]))
+
+    keep = set()
+    if keep_ratio >= 0.999:
+        keep = {f for _, _, f in cards}
+    else:
+        acc = 0.5
+        for _, _, f in cards:
+            acc += keep_ratio
+            if acc >= 1.0:
+                acc -= 1.0
+                keep.add(f)
+
+    drop = [f for f in bm.faces if f not in keep]
+    if drop:
+        bmesh.ops.delete(bm, geom=drop, context="FACES")
+
+    if abs(card_scale - 1.0) > 1e-4:
+        for f in bm.faces:
+            c = f.calc_center_median()
+            for v in f.verts:
+                v.co = c + (v.co - c) * card_scale
+
+    out_me = bpy.data.meshes.new(name)
+    bm.to_mesh(out_me)
+    bm.free()
+    out_me.materials.clear()
+    out_me.materials.append(leaf_mat)
+    out_me.update()
+    out_me.calc_loop_triangles()
+    return out_me
+
+
+def build_solid_clumps_from_cards(leaves_me, solid_mat, cell_size, clump_scale, up_axis, name):
+    """Cluster L0's real leaf cards onto a 3D grid and emit solid low-poly bough clumps at each
+    occupied cluster's centroid so L3 matches L0/L1/L2's exact silhouette without alpha testing."""
+    from mathutils import Matrix
+
+    bm_src = bmesh.new()
+    bm_src.from_mesh(leaves_me)
+    buckets = {}
+    for f in bm_src.faces:
+        c = f.calc_center_median()
+        sz = math.sqrt(max(f.calc_area(), 1e-6))
+        key = (
+            int(math.floor(c.x / cell_size)),
+            int(math.floor(c.y / cell_size)),
+            int(math.floor(c.z / cell_size)),
+        )
+        buckets.setdefault(key, []).append((c.copy(), sz))
+    bm_src.free()
+
+    bm_out = bmesh.new()
+    squash = Matrix.Identity(4)
+    squash[up_axis][up_axis] = 0.80
+    for key in sorted(buckets.keys()):
+        pts = buckets[key]
+        if len(pts) < 2:
+            continue
+        n = float(len(pts))
+        mean = Vector((0.0, 0.0, 0.0))
+        mean_sz = 0.0
+        for p, sz in pts:
+            mean += p
+            mean_sz += sz
+        mean /= n
+        mean_sz /= n
+        var = sum((p - mean).length_squared for p, _ in pts) / n
+        spread = math.sqrt(var)
+        rad = max(0.32, min(0.92, (0.55 * spread + 0.45 * mean_sz) * clump_scale))
+        xform = Matrix.Translation(mean) @ squash
+        bmesh.ops.create_icosphere(bm_out, subdivisions=1, radius=rad, matrix=xform)
+
+    out_me = bpy.data.meshes.new(name)
+    bm_out.to_mesh(out_me)
+    bm_out.free()
+    out_me.materials.clear()
+    out_me.materials.append(solid_mat)
+    out_me.update()
+    out_me.calc_loop_triangles()
+    return out_me
+
+
+def export_lod_pair(bark_me, leaf_me, out_prefix, args, extra_meta=None):
+    bark_ob = bpy.data.objects.new("exp_bark", bark_me)
+    leaf_ob = bpy.data.objects.new("exp_leaves", leaf_me)
+    bpy.context.scene.collection.objects.link(bark_ob)
+    bpy.context.scene.collection.objects.link(leaf_ob)
+    export_single(bark_ob, out_prefix + "_bark.glb")
+    export_single(leaf_ob, out_prefix + "_leaves.glb")
+    dims = tuple(round(v, 3) for v in bark_ob.dimensions)
+    bpy.data.objects.remove(bark_ob, do_unlink=True)
+    bpy.data.objects.remove(leaf_ob, do_unlink=True)
+    bark_me.calc_loop_triangles()
+    leaf_me.calc_loop_triangles()
+    bark_tris = len(bark_me.loop_triangles)
+    leaf_tris = len(leaf_me.loop_triangles)
+    manifest = {
+        "species": args.species,
+        "seed": args.seed,
+        "radial": args.radial,
+        "smooth": args.smooth,
+        "res": args.res,
+        "leaf_density": args.leaf_density,
+        "leaf_scale": args.leaf_scale,
+        "dims": dims,
+        "bark_tris": bark_tris,
+        "leaf_tris": leaf_tris,
+        "total_tris": bark_tris + leaf_tris,
+    }
+    if extra_meta:
+        manifest.update(extra_meta)
+    with open(out_prefix + ".json", "w") as fh:
+        json.dump(manifest, fh, indent=2)
+    print("RESULT", out_prefix, json.dumps(manifest))
+
+
 def main():
     args = parse_args()
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -262,10 +457,10 @@ def main():
 
     ob = build_tree(args)
     bark = bark_material()
-    leaf = leaf_material_solid() if args.leaf_solid else leaf_material(args.leaf_tex)
+    leaf = leaf_material_solid() if (args.leaf_solid and not args.derive_chain) else leaf_material(args.leaf_tex)
     ob.data.materials.append(bark)
 
-    card = leaf_card(args.card_size, leaf, solid=args.leaf_solid)
+    card = leaf_card(args.card_size, leaf, solid=(args.leaf_solid and not args.derive_chain))
     distribute_leaves(
         ob,
         leaf_object=card,
@@ -276,14 +471,10 @@ def main():
 
     oe, ev = evaluated_mesh(ob)
     slots = [m.name if m else "" for m in ev.materials]
-    tris_bark = sum(
-        1 for p in ev.polygons if p.material_index == slots.index("bark")
-    )
     print("SLOTS", slots)
     print("FACES", {s: sum(1 for p in ev.polygons if p.material_index == i) for i, s in enumerate(slots)})
 
     dims = tuple(round(v, 3) for v in ob.dimensions)
-    tris_total = len(ev.loop_triangles)
 
     bark_me = split_by_material(ev, "bark")
     leaf_me = split_by_material(ev, "leaf")
@@ -298,43 +489,76 @@ def main():
     leaves_me.materials.clear()
     leaves_me.materials.append(leaf)
 
-    bark_ob = bpy.data.objects.new("bark", bark_me)
-    leaf_ob = bpy.data.objects.new("leaves", leaves_me)
-    bpy.context.scene.collection.objects.link(bark_ob)
-    bpy.context.scene.collection.objects.link(leaf_ob)
+    # Detect actual vertical axis from bark vertex spans (Blender Z-up vs Y-up).
+    spans = [
+        max(v.co[ax] for v in bark_me.vertices) - min(v.co[ax] for v in bark_me.vertices)
+        for ax in range(3)
+    ]
+    up_axis = max(range(3), key=lambda ax: spans[ax])
+    print("BARK_SPANS", [round(s, 3) for s in spans], "UP_AXIS", up_axis)
+
     # exports must not carry the leaf card template or the source tree
     ob.hide_set(True)
     card.hide_set(True)
 
-    bark_tris = len(bark_me.loop_triangles) if bark_me.loop_triangles else len(bark_me.polygons)
-    leaf_tris = len(leaves_me.loop_triangles) if leaves_me.loop_triangles else len(leaves_me.polygons)
+    out = args.out
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+
+    if args.taper > 0.0:
+        lo_up = min(v.co[up_axis] for v in bark_me.vertices)
+        hi_up = max(v.co[up_axis] for v in bark_me.vertices)
+        span_up = (hi_up - lo_up) or 1.0
+        horiz = [ax for ax in range(3) if ax != up_axis]
+        for me in (bark_me, leaves_me):
+            for v in me.vertices:
+                u = max(0.0, (v.co[up_axis] - lo_up) / span_up)
+                f = max(0.05, 1.0 - args.taper * u)
+                v.co[horiz[0]] *= f
+                v.co[horiz[1]] *= f
+        bark_me.update()
+        leaves_me.update()
+
+    if args.derive_chain:
+        ref_lo = min(v.co[up_axis] for v in bark_me.vertices)
+        ref_hi = max(v.co[up_axis] for v in bark_me.vertices)
+        solid_mat = leaf_material_solid()
+
+        # L0: close-up hero (< 28 m) - gently decimated bark + full cards from master
+        l0_bark = decimate_bark_mesh(bark_me, bark, 0.55, 0.0001, "l0_bark", up_axis, ref_lo, ref_hi)
+        l0_leaf = subsample_leaf_cards(leaves_me, leaf, 1.00, 1.00, up_axis, "l0_leaf")
+        export_lod_pair(l0_bark, l0_leaf, out, args, {"lod": 0, "bark_ratio": 0.55, "leaf_keep": 1.00})
+
+        # L1: near/mid panorama (28-58 m) - same skeleton, ~52% cards scaled 1.24x to keep coverage
+        l1_bark = decimate_bark_mesh(bark_me, bark, 0.55, 0.08, "l1_bark", up_axis, ref_lo, ref_hi)
+        l1_leaf = subsample_leaf_cards(leaves_me, leaf, 0.52, 1.24, up_axis, "l1_leaf")
+        export_lod_pair(l1_bark, l1_leaf, out + "_l1", args, {"lod": 1, "bark_ratio": 0.55, "weld": 0.08, "leaf_keep": 0.52})
+
+        # L2: mid-far (58-105 m) - same skeleton, ~24% cards scaled 1.52x
+        l2_bark = decimate_bark_mesh(bark_me, bark, 0.50, 0.16, "l2_bark", up_axis, ref_lo, ref_hi)
+        l2_leaf = subsample_leaf_cards(leaves_me, leaf, 0.24, 1.52, up_axis, "l2_leaf")
+        export_lod_pair(l2_bark, l2_leaf, out + "_l2", args, {"lod": 2, "bark_ratio": 0.50, "weld": 0.16, "leaf_keep": 0.24})
+
+        # L3: far solid opaque (105 m+ & far shadow cascade) - clumps placed on L0's real canopy
+        l3_bark = decimate_bark_mesh(bark_me, bark, 0.45, 0.30, "l3_bark", up_axis, ref_lo, ref_hi)
+        l3_leaf = build_solid_clumps_from_cards(leaves_me, solid_mat, 1.15, 0.92, up_axis, "l3_leaf")
+        export_lod_pair(l3_bark, l3_leaf, out + "_l3", args, {"lod": 3, "bark_ratio": 0.45, "weld": 0.30, "leaf_solid": True})
+        return
+
+    bark_ob = bpy.data.objects.new("bark", bark_me)
+    leaf_ob = bpy.data.objects.new("leaves", leaves_me)
+    bpy.context.scene.collection.objects.link(bark_ob)
+    bpy.context.scene.collection.objects.link(leaf_ob)
+
+    if args.decimate < 1.0:
+        ref_lo = min(v.co[up_axis] for v in bark_me.vertices)
+        ref_hi = max(v.co[up_axis] for v in bark_me.vertices)
+        bark_me = decimate_bark_mesh(bark_me, bark, args.decimate, 0.0001, "bark_dec", up_axis, ref_lo, ref_hi)
+        bark_ob.data = bark_me
+
     bark_me.calc_loop_triangles()
     leaves_me.calc_loop_triangles()
     bark_tris = len(bark_me.loop_triangles)
     leaf_tris = len(leaves_me.loop_triangles)
-
-    out = args.out
-    if args.taper > 0.0:
-        hi = max(v.co.y for v in bark_me.vertices) or 1.0
-        for me in (bark_me, leaves_me):
-            for v in me.vertices:
-                f = max(0.05, 1.0 - args.taper * (v.co.y / hi))
-                v.co.x *= f
-                v.co.z *= f
-        bark_me.update()
-        leaves_me.update()
-        bark_me.calc_loop_triangles()
-        leaves_me.calc_loop_triangles()
-        bark_tris = len(bark_me.loop_triangles)
-        leaf_tris = len(leaves_me.loop_triangles)
-    if args.decimate < 1.0:
-        mod = bark_ob.modifiers.new("lod_decimate", "DECIMATE")
-        mod.decimate_type = "COLLAPSE"
-        mod.ratio = args.decimate
-        bpy.context.view_layer.objects.active = bark_ob
-        bpy.ops.object.modifier_apply(modifier=mod.name)
-        bark_me.calc_loop_triangles()
-        bark_tris = len(bark_me.loop_triangles)
     export_single(bark_ob, out + "_bark.glb")
     export_single(leaf_ob, out + "_leaves.glb")
 

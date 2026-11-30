@@ -1,6 +1,6 @@
 # ADR 0075: hero-tree bands widened to 55 / 90 / 135 m
 
-Status: accepted (2026-11-29)
+Status: superseded by 0078 (2026-11-30): bands 28 / 58 / 105 m on a chain derived from one skeleton.
 
 ## The complaint
 

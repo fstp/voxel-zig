@@ -21,9 +21,6 @@ const FRAG_SRC: [:0]const u8 = @embedFile("../shaders/sky_frag.frag");
 pub const SkyRenderer = struct {
     shader: Shader,
     vao: gl.uint,
-    query: gl.uint = 0,
-    /// Milliseconds the sky pass took on the GPU last frame, for the HUD.
-    last_ms: f32 = 0,
     /// Optional atmospheric horizon haze + Mie glow (ADR 0021). Off by default so the engine's
     /// accepted sky look is unchanged; the DC viewer turns it on for the atmosphere pass.
     atmosphere: bool = false,
@@ -46,14 +43,10 @@ pub const SkyRenderer = struct {
         gl.GenVertexArrays(1, @ptrCast(&vao));
         gl.BindVertexArray(vao);
 
-        var query: gl.uint = 0;
-        gl.GenQueries(1, @ptrCast(&query));
-
-        return .{ .shader = shader, .vao = vao, .query = query };
+        return .{ .shader = shader, .vao = vao };
     }
 
     pub fn deinit(self: *SkyRenderer) void {
-        if (self.query != 0) gl.DeleteQueries(1, @ptrCast(&self.query));
         gl.DeleteVertexArrays(1, @ptrCast(&self.vao));
         self.shader.deinit();
     }
@@ -114,17 +107,11 @@ pub const SkyRenderer = struct {
         });
         self.shader.setFloat("u_atmosphere", if (self.atmosphere) 1.0 else 0.0);
 
+        // No timer query here: the caller wraps this draw in its own deferred GL_TIME_ELAPSED
+        // query, and a second one nested inside it is GL_INVALID_OPERATION (and its old immediate
+        // QUERY_RESULT read was a CPU-GPU sync point every frame).
         gl.BindVertexArray(self.vao);
-        if (self.query != 0) gl.BeginQuery(gl.TIME_ELAPSED, self.query);
         gl.DrawArrays(gl.TRIANGLES, 0, 3);
-        if (self.query != 0) gl.EndQuery(gl.TIME_ELAPSED);
-
-        if (self.query != 0) {
-            // The binding wants a many-pointer, so hand it a one-element array.
-            var nanoseconds = [_]u64{0};
-            gl.GetQueryObjectui64v(self.query, gl.QUERY_RESULT, &nanoseconds);
-            self.last_ms = @as(f32, @floatFromInt(nanoseconds[0])) / 1_000_000.0;
-        }
 
         // Give the state back. Leaving depth writes off here is what made the
         // world see-through: the terrain then never wrote depth and chunks drew
