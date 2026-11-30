@@ -11,9 +11,10 @@ const Vertex = @import("../world/dc_world.zig").Vertex;
 const ShadowRenderer = @import("shadow_renderer.zig").ShadowRenderer;
 const stb = @import("stb.zig");
 
-/// Resident patch slots. `VOXEL_RING=1` keeps a 3x3 ring of these alive; the legacy single-patch
-/// path uses slots 0 and 1 as its two mesh sides.
+/// Resident patch slots. The 3x3 ring keeps nine slots alive plus one staging slot so a carved
+/// (`.stale`) patch keeps drawing its previous mesh untouched while the rebuild streams in.
 pub const RING_SLOTS_MODULE: usize = 9;
+const TOTAL_SLOTS_MODULE: usize = RING_SLOTS_MODULE + 1;
 
 const ground_jpg = @embedFile("../assets/textures/ground_grass.jpg");
 const ground_patch_jpg = @embedFile("../assets/textures/ground_patch.jpg");
@@ -514,6 +515,9 @@ pub const DcRenderer = struct {
     /// How many resident patches this renderer can hold at once (see the module-level
     /// `RING_SLOTS`). Exposed through the type so the app can assert its ring fits.
     pub const RING_SLOTS: usize = RING_SLOTS_MODULE;
+    /// Extra VAO/VBO/EBO slot for rebuilding a `.stale` cell off-screen and swapping atomically.
+    pub const STAGING_SLOT: usize = RING_SLOTS_MODULE;
+    const TOTAL_SLOTS: usize = TOTAL_SLOTS_MODULE;
 
     /// Atmosphere for the aerial-perspective composite (ADR 0072): the sky's zenith colour in
     /// display space, and the distance veil that dissolves the patch edge. Set per frame.
@@ -536,19 +540,15 @@ pub const DcRenderer = struct {
     gl_check: u8 = 3,
     shader: Shader,
     depth_shader: Shader,
-    /// Two mesh sides (ADR 0042): the pending patch is uploaded into the back side across the
-    /// suspension frames, and the swap only flips which side is drawn.
-    ///
-    /// The 3x3 ring (task 15.36) reuses the same arrays as nine independent slots, each holding a
-    /// resident patch. Only one of the two schemes is active per run: `VOXEL_RING=1` uses slots
-    /// 0..8 and never touches `front`/`back`; the legacy single-patch path uses slots 0 and 1.
-    vao: [RING_SLOTS]gl.uint = @splat(0),
-    vbo: [RING_SLOTS]gl.uint = @splat(0),
-    ebo: [RING_SLOTS]gl.uint = @splat(0),
-    cap_v: [RING_SLOTS]usize = @splat(0),
-    cap_i: [RING_SLOTS]usize = @splat(0),
-    counts: [RING_SLOTS]usize = @splat(0),
-    vcounts: [RING_SLOTS]usize = @splat(0),
+    /// Nine independent resident slots for the 3x3 ring (ADR 0076) plus one staging slot
+    /// (`STAGING_SLOT`) so an edited cell keeps drawing its previous mesh while rebuilding.
+    vao: [TOTAL_SLOTS]gl.uint = @splat(0),
+    vbo: [TOTAL_SLOTS]gl.uint = @splat(0),
+    ebo: [TOTAL_SLOTS]gl.uint = @splat(0),
+    cap_v: [TOTAL_SLOTS]usize = @splat(0),
+    cap_i: [TOTAL_SLOTS]usize = @splat(0),
+    counts: [TOTAL_SLOTS]usize = @splat(0),
+    vcounts: [TOTAL_SLOTS]usize = @splat(0),
     front: usize = 0,
     /// One 64x64 heightfield-AO map per slot, with the patch origin it covers. A ring slot drawn
     /// with another patch's AO map is lit by a bake from up to 512 m away.
@@ -680,12 +680,14 @@ pub const DcRenderer = struct {
     }
 
     pub fn deinit(self: *DcRenderer) void {
-        for (0..RING_SLOTS) |i| {
+        for (0..TOTAL_SLOTS) |i| {
             if (self.vao[i] != 0) {
                 gl.DeleteVertexArrays(1, @ptrCast(&self.vao[i]));
                 gl.DeleteBuffers(1, @ptrCast(&self.vbo[i]));
                 gl.DeleteBuffers(1, @ptrCast(&self.ebo[i]));
             }
+        }
+        for (0..RING_SLOTS) |i| {
             if (self.ao_tex[i] != 0) gl.DeleteTextures(1, @ptrCast(&self.ao_tex[i]));
         }
         for (0..3) |i| {
@@ -965,21 +967,30 @@ pub const DcRenderer = struct {
 
     /// True when this slot can hold the given mesh without reallocating.
     pub fn slotFits(self: *const DcRenderer, slot: usize, vert_count: usize, idx_count: usize) bool {
-        if (slot >= RING_SLOTS) return false;
+        if (slot >= TOTAL_SLOTS) return false;
         return self.cap_v[slot] >= vert_count * @sizeOf(Vertex) and self.cap_i[slot] >= idx_count * @sizeOf(u32);
     }
 
-    /// Prepare a ring slot for a sliced upload and remember its index count.
+    /// Prepare a ring or staging slot for a sliced upload and remember its index count.
     pub fn beginSlotUpload(self: *DcRenderer, slot: usize, vert_count: usize, idx_count: usize) void {
-        if (slot >= RING_SLOTS) return;
+        if (slot >= TOTAL_SLOTS) return;
         self.ensureSide(slot, vert_count * @sizeOf(Vertex), idx_count * @sizeOf(u32));
         self.bindAttributes(slot);
         self.counts[slot] = idx_count;
     }
 
-    /// Copy one slice of a ring patch's mesh into its slot.
+    /// Copy one slice of a ring patch's mesh into its slot. Unbinds the VAO first because
+    /// `GL_ELEMENT_ARRAY_BUFFER` binding is part of VAO state: omitting `BindVertexArray(0)`
+    /// overwrites the EBO of whichever VAO was left bound at the end of the previous frame.
     pub fn uploadSlotSlice(self: *DcRenderer, slot: usize, verts: []const Vertex, idx: []const u32, v_from: usize, v_to: usize, i_from: usize, i_to: usize) void {
-        if (slot >= RING_SLOTS) return;
+        if (slot >= TOTAL_SLOTS) return;
+        if (v_to * @sizeOf(Vertex) > self.cap_v[slot] or i_to * @sizeOf(u32) > self.cap_i[slot]) {
+            std.debug.print("terrain: uploadSlotSlice overflow on slot {d} (v {d}/{d} B, i {d}/{d} B)\n", .{
+                slot, v_to * @sizeOf(Vertex), self.cap_v[slot], i_to * @sizeOf(u32), self.cap_i[slot],
+            });
+            return;
+        }
+        gl.BindVertexArray(0);
         gl.BindBuffer(gl.ARRAY_BUFFER, self.vbo[slot]);
         if (v_to > v_from) {
             gl.BufferSubData(
@@ -998,24 +1009,38 @@ pub const DcRenderer = struct {
                 @as([*]const u8, @ptrCast(idx.ptr)) + i_from * @sizeOf(u32),
             );
         }
+        gl.BindBuffer(gl.ARRAY_BUFFER, 0);
+        gl.BindBuffer(gl.ELEMENT_ARRAY_BUFFER, 0);
+    }
+
+    /// Atomically swaps the staging slot's GPU mesh handles into resident slot `slot`.
+    pub fn swapStagingInto(self: *DcRenderer, slot: usize) void {
+        if (slot >= RING_SLOTS) return;
+        std.mem.swap(gl.uint, &self.vao[slot], &self.vao[STAGING_SLOT]);
+        std.mem.swap(gl.uint, &self.vbo[slot], &self.vbo[STAGING_SLOT]);
+        std.mem.swap(gl.uint, &self.ebo[slot], &self.ebo[STAGING_SLOT]);
+        std.mem.swap(usize, &self.cap_v[slot], &self.cap_v[STAGING_SLOT]);
+        std.mem.swap(usize, &self.cap_i[slot], &self.cap_i[STAGING_SLOT]);
+        std.mem.swap(usize, &self.counts[slot], &self.counts[STAGING_SLOT]);
+        std.mem.swap(usize, &self.vcounts[slot], &self.vcounts[STAGING_SLOT]);
     }
 
     pub fn setSlotCount(self: *DcRenderer, slot: usize, n: usize) void {
-        if (slot < RING_SLOTS) self.counts[slot] = n;
+        if (slot < TOTAL_SLOTS) self.counts[slot] = n;
     }
 
     /// Vertices actually in the slot. Not derivable from the index count (the mesher shares
     /// vertices between quads), and the HUD reports the real number.
     pub fn setSlotVertexCount(self: *DcRenderer, slot: usize, n: usize) void {
-        if (slot < RING_SLOTS) self.vcounts[slot] = n;
+        if (slot < TOTAL_SLOTS) self.vcounts[slot] = n;
     }
 
     pub fn slotVerts(self: *const DcRenderer, slot: usize) usize {
-        return if (slot < RING_SLOTS) self.vcounts[slot] else 0;
+        return if (slot < TOTAL_SLOTS) self.vcounts[slot] else 0;
     }
 
     pub fn slotCount(self: *const DcRenderer, slot: usize) usize {
-        return if (slot < RING_SLOTS) self.counts[slot] else 0;
+        return if (slot < TOTAL_SLOTS) self.counts[slot] else 0;
     }
 
     pub fn drawDepthSlot(self: *DcRenderer, slot: usize, view_projection: Mat4, index_count: usize) void {

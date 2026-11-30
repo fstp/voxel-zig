@@ -18,6 +18,7 @@ const GrassRenderer = vz.gfx.GrassRenderer;
 const PropRenderer = vz.gfx.PropRenderer;
 const scatter_mod = vz.world.scatter;
 const blade_stream = vz.world.blade_stream;
+const ring_mod = vz.world.patch_ring;
 
 const CHUNK: usize = dcw.CHUNK;
 const PATCH: i32 = dcw.PATCH;
@@ -69,107 +70,16 @@ fn playerSave(p: DcPlayer) dcw.PlayerSave {
     return .{ .x = p.position.x, .y = p.position.y, .z = p.position.z, .yaw = p.yaw, .pitch = p.pitch, .flying = p.flying };
 }
 
-/// One resident terrain patch of the ring (task 15.36). The mesh itself lives in a `DcRenderer`
-/// slot; this only remembers which cell the slot holds and whether it can be drawn.
-///
-/// A patch is never rebuilt because the player moved: the ring moves with him and only the
-/// entering row is meshed, so the ground under his feet is the same vertices it was a frame ago.
-/// `stale` keeps the previous mesh on screen while an edit re-meshes the cell that was carved.
-const RingCell = struct {
-    px: i32 = 0,
-    pz: i32 = 0,
-    state: enum { empty, queued, building, stale, ready } = .empty,
-};
-
-/// Slot holding that cell, if any.
-fn ringSlotFor(ring: []const RingCell, px: i32, pz: i32) ?usize {
-    for (ring, 0..) |c, i| {
-        if (c.state != .empty and c.px == px and c.pz == pz) return i;
+/// Tight vertical extent of a patch's vertices, used for per-slot frustum culling AABBs.
+fn meshYBounds(verts: []const dcw.Vertex) struct { min_y: f32, max_y: f32 } {
+    if (verts.len == 0) return .{ .min_y = 18.0, .max_y = 140.0 };
+    var lo: f32 = std.math.inf(f32);
+    var hi: f32 = -std.math.inf(f32);
+    for (verts) |v| {
+        if (v.pos[1] < lo) lo = v.pos[1];
+        if (v.pos[1] > hi) hi = v.pos[1];
     }
-    return null;
-}
-
-fn ringReady(ring: []const RingCell, px: i32, pz: i32) bool {
-    const s = ringSlotFor(ring, px, pz) orelse return false;
-    return ring[s].state == .ready or ring[s].state == .stale;
-}
-
-/// Picks the next patch to mesh: a stale cell first (the player is standing on it), then the
-/// nearest cell of the ring that has no mesh yet. Returns null when the whole ring is resident.
-fn ringPick(ring: []RingCell, base_x: i32, base_z: i32, step: i32, eye_x: f32, eye_z: f32, radius: i32) ?usize {
-    for (ring, 0..) |c, i| {
-        if (c.state == .stale) return i;
-    }
-    var best: ?usize = null;
-    var best_d: f32 = std.math.inf(f32);
-    var dz: i32 = -radius;
-    while (dz <= radius) : (dz += 1) {
-        var dx: i32 = -radius;
-        while (dx <= radius) : (dx += 1) {
-            const px = base_x + dx * step;
-            const pz = base_z + dz * step;
-            const slot = ringSlotFor(ring, px, pz) orelse continue;
-            if (ring[slot].state != .queued) continue;
-            const mx = @as(f32, @floatFromInt(px * @as(i32, @intCast(dcw.CHUNK)))) + 128.0;
-            const mz = @as(f32, @floatFromInt(pz * @as(i32, @intCast(dcw.CHUNK)))) + 128.0;
-            const d = (mx - eye_x) * (mx - eye_x) + (mz - eye_z) * (mz - eye_z);
-            if (d < best_d) {
-                best_d = d;
-                best = slot;
-            }
-        }
-    }
-    return best;
-}
-
-/// Hands out a slot for a cell that is not resident (an empty one, else the one furthest from the
-/// eye). The ring is sized so this cannot evict a cell that is still wanted.
-fn ringAcquire(ring: []RingCell, eye_x: f32, eye_z: f32, px: i32, pz: i32) ?usize {
-    for (ring, 0..) |c, i| {
-        if (c.state == .empty) {
-            ring[i] = .{ .px = px, .pz = pz, .state = .queued };
-            return i;
-        }
-    }
-    var far: ?usize = null;
-    var far_d: f32 = -1;
-    for (ring, 0..) |c, i| {
-        if (c.state == .building) continue;
-        const mx = @as(f32, @floatFromInt(c.px * @as(i32, @intCast(dcw.CHUNK)))) + 128.0;
-        const mz = @as(f32, @floatFromInt(c.pz * @as(i32, @intCast(dcw.CHUNK)))) + 128.0;
-        const d = (mx - eye_x) * (mx - eye_x) + (mz - eye_z) * (mz - eye_z);
-        if (d > far_d) {
-            far_d = d;
-            far = i;
-        }
-    }
-    if (far) |i| {
-        ring[i] = .{ .px = px, .pz = pz, .state = .queued };
-        return i;
-    }
-    return null;
-}
-
-/// Keeps the slot table in step with the ring around (cx,cz): a cell that leaves the ring stops
-/// being drawn and frees its slot, a cell that enters gets one marked `.queued`.
-fn ringSync(ring: []RingCell, base_x: i32, base_z: i32, step: i32, radius: i32, eye_x: f32, eye_z: f32) void {
-    // Evict first, acquire second. The other order left no free slot on the frame the ring moved,
-    // and the acquire then stole a resident cell - which made three cells rebuild forever.
-    for (ring, 0..) |c, i| {
-        if (c.state == .empty) continue;
-        const inside = c.px >= base_x - radius * step and c.px <= base_x + radius * step and
-            c.pz >= base_z - radius * step and c.pz <= base_z + radius * step;
-        if (!inside and c.state != .building) ring[i] = .{};
-    }
-    var dz: i32 = -radius;
-    while (dz <= radius) : (dz += 1) {
-        var dx: i32 = -radius;
-        while (dx <= radius) : (dx += 1) {
-            const px = base_x + dx * step;
-            const pz = base_z + dz * step;
-            if (ringSlotFor(ring, px, pz) == null) _ = ringAcquire(ring, eye_x, eye_z, px, pz);
-        }
-    }
+    return .{ .min_y = lo, .max_y = hi };
 }
 
 const HudStats = struct {
@@ -521,31 +431,38 @@ pub fn main(init: std.process.Init) !void {
     var pending = false;
     var pending_x: i32 = 0;
     var pending_z: i32 = 0;
-    var pending_cursor: i32 = 0;
 
-    // 3x3 ring (task 15.36): the centre patch and its eight neighbours stay resident, so the world
-    // does not end 128 m from the player and no patch is rebuilt under him. Nearest missing cell is
-    // meshed first, four chunks a frame.
+    // 3x3 ring (task 15.36 / ADR 0076): the cell containing the player and its eight neighbours
+    // stay resident, so the world does not end 128 m from the camera and no patch is rebuilt under
+    // him. Nearest missing cell is meshed first, four chunks a frame.
     const RING_R: i32 = 1;
     const RING_N: usize = (2 * RING_R + 1) * (2 * RING_R + 1);
     comptime {
         if (RING_N != vz.gfx.DcRenderer.RING_SLOTS) @compileError("ring size and renderer slots disagree");
     }
-    var ring: [RING_N]RingCell = @splat(.{});
+    var ring: [RING_N]ring_mod.Cell = @splat(.{});
     // Props per resident cell, and their union - what is drawn. Trees, rocks, snow and shore are
     // world-anchored instances, so a union of nine cells is one instance list, not nine draws
     // (15.36c).
     var ring_props: [RING_N]scatter_mod.Scatter = @splat(.{});
     var ring_props_built: [RING_N]bool = @splat(false);
+    defer {
+        for (0..RING_N) |si| {
+            if (ring_props_built[si]) ring_props[si].deinit(alloc);
+        }
+    }
     var props_union: scatter_mod.Scatter = .{};
+    defer props_union.deinit(alloc);
     var props_union_dirty = true;
+    var ring_warmed = false;
     var ring_build: ?usize = null;
+    var ring_upload_slot: usize = 0;
     var ring_cursor: i32 = 0;
     var ring_up_v: usize = 0;
     var ring_up_i: usize = 0;
     var rebuilds: usize = 0;
-    const seed_x = @divFloor(patch_origin, PATCH) * PATCH;
-    const seed_z = @divFloor(patch_origin_z, PATCH) * PATCH;
+    const seed_x = ring_mod.baseCoord(player.position.x, CHUNK, PATCH);
+    const seed_z = ring_mod.baseCoord(player.position.z, CHUNK, PATCH);
     const first = try dcw.meshPatch(alloc, edits.items, seed_x, seed_z, &all_verts, &all_idx);
     const all_verts_s = all_verts.items;
     const all_idx_s = all_idx.items;
@@ -573,7 +490,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("kernel: emitted {d}, skipped_missing {d}, skipped_bounds {d}, ambiguous cells {d}, degenerate quads {d}, min tri area {d:.6}\n", .{
         first.quads, first.skipped_missing, first.skipped_bounds, first.ambiguous, first.degenerate, first.min_area,
     });
-    try dcw.diagnoseMesh(alloc, all_verts_s, all_idx_s, patch_origin, patch_origin_z);
+    try dcw.diagnoseMesh(alloc, all_verts_s, all_idx_s, seed_x, seed_z);
     {
         const dup = try dcw.countNearDuplicates(alloc, all_verts_s);
         std.debug.print("duplicates: exact {d}, near (<0.5 block, >1e-5) {d}\n", .{ dup.exact, dup.near });
@@ -587,7 +504,7 @@ pub fn main(init: std.process.Init) !void {
     var probe_idx: std.ArrayList(u32) = .empty;
     defer probe_idx.deinit(alloc);
     const t_rebuild = nowNsIo(io);
-    const probe = try dcw.meshPatch(alloc, edits.items, patch_origin, patch_origin_z, &probe_verts, &probe_idx);
+    const probe = try dcw.meshPatch(alloc, edits.items, seed_x, seed_z, &probe_verts, &probe_idx);
     const rebuild_ms = @as(f64, @floatFromInt(nowNsIo(io) - t_rebuild)) / 1e6;
     const identical = probe_verts.items.len == all_verts_s.len and probe_idx.items.len == all_idx_s.len and probe.quads == first.quads;
     std.debug.print("rebuild: {d} quads in {d:.1} ms, identical to the first build: {}\n", .{ probe.quads, rebuild_ms, identical });
@@ -598,11 +515,14 @@ pub fn main(init: std.process.Init) !void {
     var renderer = try vz.gfx.DcRenderer.init();
     renderer.debug_snow = init.environ_map.get("VOXEL_DEBUG_SNOW") != null;
     defer renderer.deinit();
-    // The centre patch goes straight into its ring slot; the eight neighbours are meshed while the
-    // first seconds run, so nothing is ever rebuilt under the player (task 15.36).
+    // The centre patch (the aligned cell containing the player) goes straight into its ring slot;
+    // the eight neighbours are meshed while the first seconds run (task 15.36).
     renderer.setAoEnabled(ao_enabled);
     {
-        const slot = ringAcquire(&ring, player.position.x, player.position.z, seed_x, seed_z) orelse 0;
+        const slot = ring_mod.acquire(&ring, player.position.x, player.position.z, seed_x, seed_z, CHUNK) orelse 0;
+        const yb = meshYBounds(all_verts_s);
+        ring[slot].min_y = yb.min_y;
+        ring[slot].max_y = yb.max_y;
         renderer.beginSlotUpload(slot, all_verts_s.len, all_idx_s.len);
         renderer.uploadSlotSlice(slot, all_verts_s, all_idx_s, 0, all_verts_s.len, 0, all_idx_s.len);
         renderer.setSlotCount(slot, all_idx_s.len);
@@ -612,20 +532,30 @@ pub fn main(init: std.process.Init) !void {
     }
     if (ao_enabled) {
         const ao_t0 = nowNsIo(io);
-        ao_work = try vz.world.heightfield_ao.build(
-            alloc,
-            @floatFromInt(patch_origin * @as(i32, @intCast(CHUNK))),
-            @floatFromInt(patch_origin_z * @as(i32, @intCast(CHUNK))),
-            @floatFromInt(PATCH * @as(i32, @intCast(CHUNK))),
-        );
-        renderer.uploadAo(
-            renderer.front,
-            ao_work.?,
-            @floatFromInt(patch_origin * @as(i32, @intCast(CHUNK))),
-            @floatFromInt(patch_origin_z * @as(i32, @intCast(CHUNK))),
-            @floatFromInt(PATCH * @as(i32, @intCast(CHUNK))),
-        );
+        const seed_mx: f32 = @floatFromInt(seed_x * @as(i32, @intCast(CHUNK)));
+        const seed_mz: f32 = @floatFromInt(seed_z * @as(i32, @intCast(CHUNK)));
+        const patch_span: f32 = @floatFromInt(PATCH * @as(i32, @intCast(CHUNK)));
+        ao_work = try vz.world.heightfield_ao.build(alloc, seed_mx, seed_mz, patch_span);
+        renderer.uploadAo(renderer.front, ao_work.?, seed_mx, seed_mz, patch_span);
         std.debug.print("ao: 64x64 in {d:.2} ms\n", .{@as(f64, @floatFromInt(nowNsIo(io) - ao_t0)) / 1e6});
+    }
+    // Props for the startup seed cell live in `ring_props[renderer.front]`, so slot 0 is included
+    // in `props_union` from frame 1 (previously slot 0 had no props until evicted and re-entered).
+    {
+        const pt = nowNsIo(io);
+        ring_props[renderer.front] = try scatter_mod.buildProps(
+            alloc,
+            edits.items,
+            @floatFromInt(seed_x * @as(i32, @intCast(CHUNK))),
+            @floatFromInt(seed_z * @as(i32, @intCast(CHUNK))),
+            @floatFromInt(PATCH * @as(i32, @intCast(CHUNK))),
+        );
+        ring_props_built[renderer.front] = true;
+        props_union_dirty = true;
+        std.debug.print("ring: props for ({d},{d}) {d} trees, {d} rocks in {d:.1} ms\n", .{
+            seed_x, seed_z, ring_props[renderer.front].trees.items.len, ring_props[renderer.front].rocks.items.len,
+            @as(f64, @floatFromInt(nowNsIo(io) - pt)) / 1e6,
+        });
     }
 
     const scatter_t0 = nowNsIo(io);
@@ -1036,6 +966,7 @@ pub fn main(init: std.process.Init) !void {
         const t0 = nowNsIo(io);
         water.buildTile(
             renderer.front,
+            edits.items,
             @floatFromInt(seed_x * @as(i32, @intCast(CHUNK))),
             @floatFromInt(seed_z * @as(i32, @intCast(CHUNK))),
             @floatFromInt(PATCH * @as(i32, @intCast(CHUNK))),
@@ -1170,8 +1101,6 @@ pub fn main(init: std.process.Init) !void {
     var stream_dirty: usize = 0;
     var blade_job: blade_stream.Job = .{ .cx = 0, .cz = 0 };
     var props_ready = false;
-    var ao_pending_done = false;
-    var water_pending_done = false;
     var q_shadow = [2]GpuQuery{ GpuQuery{}, GpuQuery{} };
     var q_sky = GpuQuery{};
     var q_terrain = GpuQuery{};
@@ -1186,6 +1115,8 @@ pub fn main(init: std.process.Init) !void {
     const water_refract = if (init.environ_map.get("VOXEL_WATER_REFRACT")) |raw| !(raw.len > 0 and raw[0] == '0') else true;
     // VOXEL_WATER_REFLECT=0 turns the planar pass off; on by default (ADR 0065).
     const water_reflect = if (init.environ_map.get("VOXEL_WATER_REFLECT")) |raw| !(raw.len > 0 and raw[0] == '0') else true;
+    // VOXEL_RING_CULL=0 disables per-slot frustum culling for A/B measurements.
+    const ring_cull = if (init.environ_map.get("VOXEL_RING_CULL")) |raw| !(raw.len > 0 and raw[0] == '0') else true;
     // VOXEL_WATER_DEBUG=1 blits the reflection target; =2 makes the water shader output the
     // reflection it sampled, which is what shows a UV mistake from a faint reflection.
     // VOXEL_PROP_HIDE="rocks,snow": skip individual prop classes in the main pass. Small and blunt on
@@ -1211,12 +1142,7 @@ pub fn main(init: std.process.Init) !void {
     else
         0;
     const water_debug = water_debug_mode == 2;
-    var q_water_swap = GpuQuery{};
-    var q_swprops = GpuQuery{};
     var q_hud = GpuQuery{};
-    var q_flip = GpuQuery{};
-    var q_ao = GpuQuery{};
-    var swap_gpu_pending = false;
     // VOXEL_GPU_SYNC=1: drain the GPU at frame end so the CPU frame time includes the queue.
     const gpu_sync = if (init.environ_map.get("VOXEL_GPU_SYNC")) |raw| raw.len > 0 and raw[0] == '1' else false;
     const pre_swap_finish = if (init.environ_map.get("VOXEL_PRE_SWAP_FINISH")) |raw| raw.len > 0 and raw[0] == '1' else false;
@@ -1226,14 +1152,9 @@ pub fn main(init: std.process.Init) !void {
     const fixed_dt: f64 = 1.0 / 60.0;
     var frame_ms: f64 = 0;
     var fps_now: f64 = 0;
+    var drawn_slots_last: usize = 0;
     frame: while (true) {
         const frame_start = nowNsIo(io);
-        if (swap_gpu_pending) {
-            swap_gpu_pending = false;
-            std.debug.print("swap gpu: flip {d:.3} ms | ao {d:.3} | water {d:.3} | props {d:.3} (GPU time)\n", .{
-                q_flip.read(), q_ao.read(), q_water_swap.read(), q_swprops.read(),
-            });
-        }
         var frame_dt = @as(f64, @floatFromInt(frame_start - last_frame_ns)) / 1e9;
         last_frame_ns = frame_start;
         frame_dt = @min(frame_dt, 0.1);
@@ -1281,8 +1202,10 @@ pub fn main(init: std.process.Init) !void {
             vz.Camera.MAX_PITCH,
         );
 
-        // Dig (left) and place (right): sphere-trace the field, append a sphere edit and rebuild
-        // the current patch. The rebuild is spread over frames like a streaming swap.
+        // Dig (left) and place (right): sphere-trace the field, append a sphere edit and mark every
+        // ring cell the sphere (plus the 2 m DC skirt) touches `.stale`. Each stale cell rebuilds
+        // into `DcRenderer.STAGING_SLOT` while its previous mesh stays drawn, then swaps atomically
+        // alongside fresh sea depths, AO and props.
         if (input.primary_click or input.secondary_click) {
             const add = input.secondary_click;
             if (dcw.raycastField(edits.items, player.eyePosition(), player.forward(), 12.0)) |hit| {
@@ -1290,25 +1213,22 @@ pub fn main(init: std.process.Init) !void {
                 std.debug.print("edit {s} at ({d:.1},{d:.1},{d:.1}), {d} total\n", .{
                     if (add) "add" else "carve", hit.x, hit.y, hit.z, edits.items.len,
                 });
-                pending = true;
-                pending_x = patch_origin;
-                pending_z = patch_origin_z;
-                // Nothing to mesh here: re-mesh the resident slots the sphere touches, and keep the
-                // old mesh on screen until each rebuild lands (15.36).
-                pending_cursor = PATCH * PATCH;
-                ao_pending_done = true;
-                water_pending_done = false;
-                next_verts.clearRetainingCapacity();
-                next_idx.clearRetainingCapacity();
-                for (&ring) |*c| {
-                    if (c.state != .ready and c.state != .stale) continue;
+                const margin: f32 = 5.0; // 3.0 m sphere radius + 2.0 m DC skirt
+                for (&ring, 0..) |*c, si| {
+                    if (c.state == .empty) continue;
                     const x0: f32 = @floatFromInt(c.px * @as(i32, @intCast(CHUNK)));
                     const z0: f32 = @floatFromInt(c.pz * @as(i32, @intCast(CHUNK)));
                     const span: f32 = @floatFromInt(PATCH * @as(i32, @intCast(CHUNK)));
-                    if (hit.x + 3.5 >= x0 and hit.x - 3.5 <= x0 + span and
-                        hit.z + 3.5 >= z0 and hit.z - 3.5 <= z0 + span)
+                    if (hit.x + margin >= x0 and hit.x - margin <= x0 + span and
+                        hit.z + margin >= z0 and hit.z - margin <= z0 + span)
                     {
-                        c.state = .stale;
+                        if (c.state == .ready or c.state == .stale) c.state = .stale;
+                        if (ring_build) |b| {
+                            if (b == si) {
+                                if (c.state == .building) c.state = .queued;
+                                ring_build = null;
+                            }
+                        }
                     }
                 }
             }
@@ -1358,23 +1278,17 @@ pub fn main(init: std.process.Init) !void {
         if (bg_magenta) gl.ClearColor(1.0, 0.0, 1.0, 1.0) else gl.ClearColor(0.30, 0.38, 0.50, 1.0);
         gl.Clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
-        // Streaming: the patch follows the player's chunk now that the camera is free.
-        const cur_cx: i32 = @divFloor(@as(i32, @intFromFloat(player.position.x)), @as(i32, @intCast(CHUNK)));
-        const cur_cz: i32 = @divFloor(@as(i32, @intFromFloat(player.position.z)), @as(i32, @intCast(CHUNK)));
+        // Streaming: the blade field follows the player's chunk; the 3x3 ring stays anchored to
+        // fixed 256 m patch cells centred on the cell that contains the player.
+        const cur_cx: i32 = @divFloor(@as(i32, @intFromFloat(@floor(player.position.x))), @as(i32, @intCast(CHUNK)));
+        const cur_cz: i32 = @divFloor(@as(i32, @intFromFloat(@floor(player.position.z))), @as(i32, @intCast(CHUNK)));
         const want_x = cur_cx - @divFloor(PATCH, 2);
         const want_z = cur_cz - @divFloor(PATCH, 2);
 
-        // Ring (15.36): keep the 3x3 around the player resident. The centre cell is almost always
-        // already there, so a swap costs no meshing; the entering row lands over the following
-        // frames, long before he reaches it. Four chunks a frame is the same budget the old
-        // single-patch stream used.
-        // Cells are whole patches on a fixed grid, not chunks: aligning them to the chunk-sized
-        // `want` made three cells rebuild every 32 m, which is the streaming the ring exists to
-        // remove. `patch_origin` still advances a chunk at a time for the scatter and the sea.
-        const ring_base_x = @divFloor(want_x, PATCH) * PATCH;
-        const ring_base_z = @divFloor(want_z, PATCH) * PATCH;
+        const ring_base_x = ring_mod.baseCoord(player.position.x, CHUNK, PATCH);
+        const ring_base_z = ring_mod.baseCoord(player.position.z, CHUNK, PATCH);
         ring_progress: {
-            ringSync(&ring, ring_base_x, ring_base_z, PATCH, RING_R, player.position.x, player.position.z);
+            ring_mod.sync(&ring, &ring_build, ring_base_x, ring_base_z, PATCH, RING_R, player.position.x, player.position.z, CHUNK);
             for (ring, 0..) |c, si| {
                 if (c.state != .empty) continue;
                 water.dropTile(si);
@@ -1384,29 +1298,31 @@ pub fn main(init: std.process.Init) !void {
                     props_union_dirty = true;
                 }
             }
-            if (ring_build) |b| {
-                const inside = ring[b].state != .empty and
-                    ring[b].px >= ring_base_x - RING_R * PATCH and ring[b].px <= ring_base_x + RING_R * PATCH and
-                    ring[b].pz >= ring_base_z - RING_R * PATCH and ring[b].pz <= ring_base_z + RING_R * PATCH;
-                if (!inside) ring_build = null;
-            }
-            // A patch is chosen in this order: the cell the pending swap is waiting for, a stale
-            // cell (the one just carved), then the nearest hole in the ring.
+            // Pick order: the cell containing the player if not yet resident, nearest stale cell
+            // (edited), then nearest queued hole in the ring.
             if (ring_build == null) {
                 var pick: ?usize = null;
-                if (pending and !ringReady(&ring, ring_base_x, ring_base_z)) {
-                    pick = ringSlotFor(&ring, ring_base_x, ring_base_z);
+                if (!ring_mod.isReady(&ring, ring_base_x, ring_base_z)) {
+                    pick = ring_mod.slotFor(&ring, ring_base_x, ring_base_z);
                 }
-                if (pick == null) pick = ringPick(&ring, ring_base_x, ring_base_z, PATCH, player.position.x, player.position.z, RING_R);
+                if (pick == null) pick = ring_mod.pick(&ring, ring_base_x, ring_base_z, PATCH, player.position.x, player.position.z, RING_R, CHUNK);
                 if (pick) |s| {
-                    ring[s].state = .building;
+                    if (ring[s].state == .stale) {
+                        // Keep `.stale` so the old mesh keeps rendering while we build into staging.
+                        ring_upload_slot = vz.gfx.DcRenderer.STAGING_SLOT;
+                    } else {
+                        ring[s].state = .building;
+                        ring_upload_slot = s;
+                    }
                     ring_build = s;
                     ring_cursor = 0;
                     ring_up_v = 0;
                     ring_up_i = 0;
                     next_verts.clearRetainingCapacity();
                     next_idx.clearRetainingCapacity();
-                    renderer.beginSlotUpload(s, all_verts.items.len + all_verts.items.len / 4 + 4096, all_idx.items.len + all_idx.items.len / 4 + 4096);
+                    const est_v = @max(all_verts.items.len + all_verts.items.len / 2 + 8192, 165_000);
+                    const est_i = @max(all_idx.items.len + all_idx.items.len / 2 + 32768, 825_000);
+                    renderer.beginSlotUpload(ring_upload_slot, est_v, est_i);
                 }
             }
             const s = ring_build orelse break :ring_progress;
@@ -1417,45 +1333,55 @@ pub fn main(init: std.process.Init) !void {
                 _ = try dcw.meshChunkInto(alloc, edits.items, ring[s].px, ring[s].pz, cx, cz, &next_verts, &next_idx);
                 ring_cursor += 1;
             }
+            // Grow the GPU buffer before slicing if a dense patch exceeds the initial estimate.
+            if (!renderer.slotFits(ring_upload_slot, next_verts.items.len, next_idx.items.len)) {
+                const grow_v = next_verts.items.len + next_verts.items.len / 4 + 4096;
+                const grow_i = next_idx.items.len + next_idx.items.len / 4 + 16384;
+                renderer.beginSlotUpload(ring_upload_slot, grow_v, grow_i);
+                ring_up_v = 0;
+                ring_up_i = 0;
+            }
+            // A quad mesh emits ~4.75 indices per vertex (6 indices / ~1.26 shared verts), so the
+            // index slice budget must be ~5x the vertex slice budget (~720 KB/frame total).
             {
-                const cap_v: usize = 12000;
-                const v_to = @min(next_verts.items.len, ring_up_v + cap_v);
-                const i_to = @min(next_idx.items.len, ring_up_i + cap_v * 3 / 2);
+                const cap_v: usize = 12_000;
+                const cap_i: usize = 60_000;
+                const v_to = ring_mod.nextSliceEnd(ring_up_v, next_verts.items.len, cap_v);
+                const i_to = ring_mod.nextSliceEnd(ring_up_i, next_idx.items.len, cap_i);
                 if (v_to > ring_up_v or i_to > ring_up_i) {
-                    renderer.uploadSlotSlice(s, next_verts.items, next_idx.items, ring_up_v, v_to, ring_up_i, i_to);
+                    renderer.uploadSlotSlice(ring_upload_slot, next_verts.items, next_idx.items, ring_up_v, v_to, ring_up_i, i_to);
                     ring_up_v = v_to;
                     ring_up_i = i_to;
                 }
             }
-            if (ring_cursor >= PATCH * PATCH) {
-                renderer.setSlotCount(s, next_idx.items.len);
-                renderer.setSlotVertexCount(s, next_verts.items.len);
-                // The sea over the same cell, in the tile with the same index: it shares the terrain
-                // slot's life, so nothing is rebuilt when the player moves (15.36b).
-                water.buildTile(
-                    s,
-                    @floatFromInt(ring[s].px * @as(i32, @intCast(CHUNK))),
-                    @floatFromInt(ring[s].pz * @as(i32, @intCast(CHUNK))),
-                    @floatFromInt(PATCH * @as(i32, @intCast(CHUNK))),
-                );
+            // Commit only once every chunk is meshed AND 100% of verts + indices are uploaded.
+            if (ring_mod.uploadComplete(ring_cursor, PATCH * PATCH, ring_up_v, next_verts.items.len, ring_up_i, next_idx.items.len)) {
+                renderer.setSlotCount(ring_upload_slot, next_idx.items.len);
+                renderer.setSlotVertexCount(ring_upload_slot, next_verts.items.len);
+                if (ring_upload_slot == vz.gfx.DcRenderer.STAGING_SLOT) {
+                    renderer.swapStagingInto(s);
+                }
+                const yb = meshYBounds(next_verts.items);
+                ring[s].min_y = yb.min_y;
+                ring[s].max_y = yb.max_y;
+                const mx: f32 = @floatFromInt(ring[s].px * @as(i32, @intCast(CHUNK)));
+                const mz: f32 = @floatFromInt(ring[s].pz * @as(i32, @intCast(CHUNK)));
+                const span: f32 = @floatFromInt(PATCH * @as(i32, @intCast(CHUNK)));
+                // The sea over the same cell, in the tile with the same index: shares the terrain
+                // slot's life and reflects sphere edits (15.36b / 15.39).
+                water.buildTile(s, edits.items, mx, mz, span);
                 if (ao_enabled) {
-                    const mx: f32 = @floatFromInt(ring[s].px * @as(i32, @intCast(CHUNK)));
-                    const mz: f32 = @floatFromInt(ring[s].pz * @as(i32, @intCast(CHUNK)));
-                    ao_work = try vz.world.heightfield_ao.build(alloc, mx, mz, @floatFromInt(PATCH * @as(i32, @intCast(CHUNK))));
-                    renderer.uploadAo(s, ao_work.?, mx, mz, @floatFromInt(PATCH * @as(i32, @intCast(CHUNK))));
+                    if (ao_work) |old| alloc.free(old);
+                    ao_work = null;
+                    ao_work = try vz.world.heightfield_ao.build(alloc, mx, mz, span);
+                    renderer.uploadAo(s, ao_work.?, mx, mz, span);
                 }
                 // Props for this cell, kept with the slot. Built here rather than at the swap so a
-                // tree is already standing when its ground enters the ring.
+                // tree is already standing when its ground enters the ring, and rebuilt on carve.
                 {
                     const pt = nowNsIo(io);
-                    ring_props[s].deinit(alloc);
-                    ring_props[s] = try scatter_mod.buildProps(
-                        alloc,
-                        edits.items,
-                        @floatFromInt(ring[s].px * @as(i32, @intCast(CHUNK))),
-                        @floatFromInt(ring[s].pz * @as(i32, @intCast(CHUNK))),
-                        @floatFromInt(PATCH * @as(i32, @intCast(CHUNK))),
-                    );
+                    if (ring_props_built[s]) ring_props[s].deinit(alloc);
+                    ring_props[s] = try scatter_mod.buildProps(alloc, edits.items, mx, mz, span);
                     ring_props_built[s] = true;
                     props_union_dirty = true;
                     std.debug.print("ring: props for ({d},{d}) {d} trees, {d} rocks in {d:.1} ms\n", .{
@@ -1467,13 +1393,16 @@ pub fn main(init: std.process.Init) !void {
                 ring_build = null;
                 var live: usize = 0;
                 for (ring) |c| {
-                    if (c.state == .ready or c.state == .stale) live += 1;
+                    if (ring_mod.isDrawable(c)) live += 1;
                 }
-                std.debug.print("ring: patch ({d},{d}) into slot {d}, {d} verts, {d}/{d} resident\n", .{ ring[s].px, ring[s].pz, s, next_verts.items.len, live, RING_N });
+                std.debug.print("ring: patch ({d},{d}) into slot {d}, {d} verts, {d} idx, {d}/{d} resident\n", .{
+                    ring[s].px, ring[s].pz, s, next_verts.items.len, next_idx.items.len, live, RING_N,
+                });
             }
         }
         // The drawn prop set is the union of the resident cells: rebuilt when a cell lands or is
-        // evicted, not per frame. ~3600 instances for a full ring, one upload.
+        // evicted, not per frame. Once the initial 3x3 ring is resident, blade blockers ride this
+        // union too so moving 32 m no longer rebuilds a 5.2 ms scalar scatter.
         if (props_union_dirty) {
             props_union_dirty = false;
             props_union.deinit(alloc);
@@ -1482,13 +1411,17 @@ pub fn main(init: std.process.Init) !void {
             for (0..RING_N) |si| {
                 if (!ring_props_built[si]) continue;
                 const c = ring[si];
-                if (c.state != .ready and c.state != .stale) continue;
+                if (!ring_mod.isDrawable(c)) continue;
                 try props_union.trees.appendSlice(alloc, ring_props[si].trees.items);
                 try props_union.bushes.appendSlice(alloc, ring_props[si].bushes.items);
                 try props_union.rocks.appendSlice(alloc, ring_props[si].rocks.items);
                 try props_union.snow.appendSlice(alloc, ring_props[si].snow.items);
                 try props_union.shore.appendSlice(alloc, ring_props[si].shore.items);
                 cells += 1;
+            }
+            if (cells == RING_N) ring_warmed = true;
+            if (ring_warmed) {
+                try stream.setBlockers(alloc, props_union.trees.items, props_union.bushes.items, props_union.rocks.items);
             }
             // VOXEL_PROP_YCHECK=1: props are placed from the height field; the mesh is the DC
             // surface, which can disagree with it. A rock whose Y is far from the field is either
@@ -1526,21 +1459,12 @@ pub fn main(init: std.process.Init) !void {
             pending = true;
             pending_x = want_x;
             pending_z = want_z;
-            // The terrain comes from the ring, so the pending pipeline only has the scatter, the
-            // blades and the sea left to do (15.36). No mesh is built for a patch that is already
-            // resident in a slot.
-            pending_cursor = PATCH * PATCH;
-            props_ready = false;
-            ao_pending_done = true;
-            water_pending_done = false;
+            // Terrain, water and props come from the ring (15.36); this pipeline only streams
+            // blade partitions. Never touch `next_verts`/`next_idx` here (they belong to `ring_progress`).
+            props_ready = ring_warmed;
             stream.begin(pending_x, pending_z, PATCH, @as(f32, @floatFromInt(pending_x * @as(i32, @intCast(CHUNK)))) + 128.0, @as(f32, @floatFromInt(pending_z * @as(i32, @intCast(CHUNK)))) + 128.0);
-            next_verts.clearRetainingCapacity();
-            next_idx.clearRetainingCapacity();
         }
         if (pending) {
-            // The swap frame only uploads props and the sea: the terrain mesh is already resident in
-            // the ring (15.36), so this pipeline meshes nothing.
-
             // Blade partitions: at most one generation job in flight, so the wait below is short;
             // on the frame a job lands it is already finished and costs only the copy.
             // Drain first, then refill: starting before draining would overwrite the in-flight job's
@@ -1552,9 +1476,6 @@ pub fn main(init: std.process.Init) !void {
                 });
             }
             const job_t0 = nowNsIo(io);
-            // A cell may only be dispatched once the pending patch's props (and so its blockers)
-            // exist: a cell built against the previous index would keep blades inside the rocks
-            // of the strip that just entered. The props build sets them later in this same frame.
             const started = if (stream.job == null and props_ready) try stream.startJobTimed(io, &blade_job, edits.items, job_t0) else false;
             if (started) {
                 std.debug.print("blades: job started for cell ({d},{d}), dispatch {d} ns\n", .{
@@ -1584,7 +1505,8 @@ pub fn main(init: std.process.Init) !void {
             stream_update_ms = stream.last_wait_ms;
             stream_dirty = if (stream.job_ptr != null) 1 else 0;
 
-            // Props for the pending patch, built once alongside the mesh slices (6.1 ms here).
+            // Startup fallback only: before the initial 3x3 ring finishes warming, keep blockers
+            // current if the player crosses a 32 m chunk immediately after launch.
             if (!props_ready) {
                 const pt = nowNsIo(io);
                 scatter.deinit(alloc);
@@ -1596,57 +1518,32 @@ pub fn main(init: std.process.Init) !void {
                     @floatFromInt(PATCH * @as(i32, @intCast(CHUNK))),
                 );
                 props_ready = true;
-                // Blades must test the new patch's props. The index is rebuilt here, before any
-                // cell of this patch is dispatched: `startJob` is gated on `props_ready`.
                 try stream.setBlockers(alloc, scatter.trees.items, scatter.bushes.items, scatter.rocks.items);
-                std.debug.print("scatter props: {d} trees, {d} bushes, {d} rocks, {d} snow, {d} shore in {d:.1} ms (off the swap frame), {d} blockers\n", .{
-                    scatter.trees.items.len,
-                    scatter.bushes.items.len,
-                    scatter.rocks.items.len,
-                    scatter.snow.items.len,
-                    scatter.shore.items.len,
-                    @as(f64, @floatFromInt(nowNsIo(io) - pt)) / 1e6,
-                    stream.blockerCount(),
+                std.debug.print("scatter props (warmup): {d} trees, {d} rocks in {d:.1} ms, {d} blockers\n", .{
+                    scatter.trees.items.len, scatter.rocks.items.len,
+                    @as(f64, @floatFromInt(nowNsIo(io) - pt)) / 1e6, stream.blockerCount(),
                 });
             }
 
-
-            if (pending_cursor >= PATCH * PATCH and stream.pendingCount() == 0 and stream.job == null and props_ready and ao_pending_done and ringReady(&ring, ring_base_x, ring_base_z)) {
+            if (stream.pendingCount() == 0 and stream.job == null and props_ready and ring_mod.isReady(&ring, ring_base_x, ring_base_z)) {
                 const swap_t = nowNsIo(io);
-                // Complete: swap the buffers and upload both at once. Uploading is the only part that
-                // must not be interrupted, and it is ~2 MB of vertex data.
-                // The new centre is already resident in a ring slot: the swap re-points the draw
-                // and the world-space origins that the scatter and the sea use, and uploads nothing
-                // (15.36). Nothing here can show a half-built mesh, because the mesh was built while
-                // the cell was still a neighbour.
-                q_flip.begin();
-                renderer.front = ringSlotFor(&ring, @divFloor(pending_x, PATCH) * PATCH, @divFloor(pending_z, PATCH) * PATCH) orelse renderer.front;
-                q_flip.end();
-                const t_flip = nowNsIo(io);
+                renderer.front = ring_mod.slotFor(&ring, ring_base_x, ring_base_z) orelse renderer.front;
                 patch_origin = pending_x;
                 patch_origin_z = pending_z;
-                const t_ao = nowNsIo(io);
-                // DIAGNOSTIC (VOXEL_PRE_SWAP_FINISH=1): drain the queue before the water upload. If the
-                // upload then costs ~0, the "water stall" is queue depth from the previous frame, not
-                // the buffer write (ADR 0057 follow-up).
                 if (pre_swap_finish) {
                     const f0 = nowNsIo(io);
                     gl.Finish();
-                    std.debug.print("pre-swap finish: {d:.2} ms of queue drained before the water upload\n", .{
+                    std.debug.print("pre-swap finish: {d:.2} ms of queue drained before blade commit\n", .{
                         @as(f64, @floatFromInt(nowNsIo(io) - f0)) / 1e6,
                     });
                 }
-                // The water grid streams in slices from the per-frame call above, so the swap block
-                // no longer uploads it and this query would measure nothing (ADR 0057).
-                const t_water = nowNsIo(io);
-                q_swprops.begin();
                 {
                     const dropped = stream.commit(alloc);
                     const pmx = @as(f32, @floatFromInt(patch_origin * @as(i32, @intCast(CHUNK)))) + 128.0;
                     const pmz = @as(f32, @floatFromInt(patch_origin_z * @as(i32, @intCast(CHUNK)))) + 128.0;
                     grass.field_centre = .{ pmx, pmz };
                     renderer.meadow_centre = .{ pmx, pmz };
-                    std.debug.print("swap: blades {d} partitions ({d} dropped), {d} instances, slots {d}/{d}; swap upload {d:.2} ms\n", .{
+                    std.debug.print("swap: blades {d} partitions ({d} dropped), {d} instances, slots {d}/{d}; swap {d:.2} ms\n", .{
                         stream.liveCount(),
                         dropped,
                         stream.liveBlades(),
@@ -1655,21 +1552,8 @@ pub fn main(init: std.process.Init) !void {
                         @as(f64, @floatFromInt(nowNsIo(io) - swap_t)) / 1e6,
                     });
                 }
-                q_swprops.end();
-                swap_gpu_pending = true;
-                const t_parts = nowNsIo(io);
-                // Water is no longer part of this block: it streams a slice per frame (ADR 0057), so
-                // printing a "water" figure here would report a bracket that measures nothing.
-                std.debug.print("swap parts: remainder {d:.2} ms | flip {d:.2} | ao {d:.2} | props+commit {d:.2}\n", .{
-                    @as(f64, @floatFromInt(t_flip - swap_t)) / 1e6,
-                    @as(f64, @floatFromInt(t_ao - t_flip)) / 1e6,
-                    @as(f64, @floatFromInt(t_water - t_ao)) / 1e6,
-                    @as(f64, @floatFromInt(t_parts - t_water)) / 1e6,
-                });
                 pending = false;
                 props_ready = false;
-                ao_pending_done = true;
-                water_pending_done = false;
                 rebuilds += 1;
                 std.debug.print("stream: patch ({d},{d}) ready, {d} rebuilds, swap {d:.2} ms\n", .{
                     patch_origin, patch_origin_z, rebuilds,
@@ -1775,10 +1659,12 @@ pub fn main(init: std.process.Init) !void {
         if (shadow.enabled) {
             shadow.update(camera.position, player.forward(), lighting.sun_dir);
             for (0..2) |ci| {
+                const shadow_frustum = vz.math.Frustum.fromViewProjection(shadow.vp[ci]);
                 q_shadow[ci].begin();
                 shadow.begin(@intCast(ci));
                 for (0..RING_N) |si| {
-                    if (ring[si].state != .ready and ring[si].state != .stale) continue;
+                    if (!ring_mod.isDrawable(ring[si])) continue;
+                    if (ring_cull and !shadow_frustum.containsAabb(ring_mod.slotAabb(ring[si].px, ring[si].pz, ring[si].min_y, ring[si].max_y, CHUNK, PATCH))) continue;
                     renderer.drawDepthSlot(si, shadow.vp[ci], renderer.slotCount(si));
                 }
                 props.drawTreesDepth(shadow.vp[ci], water_clock, props_union.trees.items, camera.position);
@@ -1895,8 +1781,9 @@ pub fn main(init: std.process.Init) !void {
         water.atmos_zenith = fog_zenith;
         water.fog_veil = fog_veil;
         water.fog_veil_start = fog_veil_start;
+        const main_frustum = vz.math.Frustum.fromViewProjection(vp);
         q_terrain.begin();
-renderer.drawBegin(
+        renderer.drawBegin(
             vp,
             camera.position,
             lighting.sun_dir,
@@ -1916,9 +1803,12 @@ renderer.drawBegin(
             mud_band,
             &shadow,
         );
+        drawn_slots_last = 0;
         for (0..RING_N) |si| {
-            if (ring[si].state != .ready and ring[si].state != .stale) continue;
+            if (!ring_mod.isDrawable(ring[si])) continue;
+            if (ring_cull and !main_frustum.containsAabb(ring_mod.slotAabb(ring[si].px, ring[si].pz, ring[si].min_y, ring[si].max_y, CHUNK, PATCH))) continue;
             renderer.drawSlot(si, renderer.slotCount(si));
+            drawn_slots_last += 1;
         }
         q_terrain.end();
         q_grass.begin();
@@ -1943,6 +1833,7 @@ renderer.drawBegin(
             water_reflection.ensure(@divTrunc(window.width, 2), @divTrunc(window.height, 2));
             const vp_r = planar_reflection.mirroredViewProjection(camera.view(), camera.projection(aspect), dcw.SEA_LEVEL);
             const eye_r = Vec3.init(camera.position.x, 2.0 * dcw.SEA_LEVEL - camera.position.y, camera.position.z);
+            const reflect_frustum = vz.math.Frustum.fromViewProjection(vp_r);
             q_reflect.begin();
             water_reflection.begin();
             sky.draw(vp_r, eye_r, &sun, true, cloud_shift);
@@ -1967,7 +1858,8 @@ renderer.drawBegin(
                 &shadow,
             );
             for (0..RING_N) |si| {
-                if (ring[si].state != .ready and ring[si].state != .stale) continue;
+                if (!ring_mod.isDrawable(ring[si])) continue;
+                if (ring_cull and !reflect_frustum.containsAabb(ring_mod.slotAabb(ring[si].px, ring[si].pz, ring[si].min_y, ring[si].max_y, CHUNK, PATCH))) continue;
                 renderer.drawSlot(si, renderer.slotCount(si));
             }
             props.drawTrees(vp_r, eye_r, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow, props_union.trees.items);
@@ -2017,7 +1909,8 @@ renderer.drawBegin(
             water_refract,
         );
         for (0..RING_N) |si| {
-            if (ring[si].state != .ready and ring[si].state != .stale) continue;
+            if (!ring_mod.isDrawable(ring[si])) continue;
+            if (ring_cull and !main_frustum.containsAabb(ring_mod.waterAabb(ring[si].px, ring[si].pz, dcw.SEA_LEVEL, CHUNK, PATCH))) continue;
             water.drawTile(si);
         }
         water.drawEnd();
@@ -2038,7 +1931,7 @@ renderer.drawBegin(
             var hud_idx: usize = 0;
             var hud_v: usize = 0;
             for (0..RING_N) |si| {
-                if (ring[si].state != .ready and ring[si].state != .stale) continue;
+                if (!ring_mod.isDrawable(ring[si])) continue;
                 hud_idx += renderer.slotCount(si);
                 hud_v += renderer.slotVerts(si);
             }
@@ -2064,10 +1957,10 @@ renderer.drawBegin(
                 .parts = stream.liveCount(),
                 .dirty = stream_dirty,
                 .update_ms = stream_update_ms,
-                .trees = scatter.trees.items.len,
-                .rocks = scatter.rocks.items.len,
-                .snow = scatter.snow.items.len,
-                .shore = scatter.shore.items.len,
+                .trees = props_union.trees.items.len,
+                .rocks = props_union.rocks.items.len,
+                .snow = props_union.snow.items.len,
+                .shore = props_union.shore.items.len,
                 .fly_speed = player.fly_speed,
                 .edits = edits.items.len,
                 .sun_hours = sun.clockHours(),
@@ -2098,19 +1991,23 @@ renderer.drawBegin(
                 stream.liveCount(), stream_dirty, stream_update_ms, stream.liveBlades(), stream.used, blade_capacity, stream.skipped_cells,
                 stream.holeCount(), stream.largestHole(),
             });
-            // The stats line reports the whole ring, which is what is submitted.
+            // The stats line reports the whole resident ring plus how many slots passed frustum culling.
             var ring_idx: usize = 0;
             var ring_v: usize = 0;
+            var ring_live: usize = 0;
             for (0..RING_N) |si| {
-                if (ring[si].state != .ready and ring[si].state != .stale) continue;
+                if (!ring_mod.isDrawable(ring[si])) continue;
                 ring_idx += renderer.slotCount(si);
                 ring_v += renderer.slotVerts(si);
+                ring_live += 1;
             }
-            std.debug.print("fps {d:.1}  worst frame {d:.2} ms  verts {d}  quads {d}  pos {d:.1} {d:.1} {d:.1}  yaw {d:.3} pitch {d:.3}  {s} {s} speed {d:.0}  lodsw {d}\n", .{
+            std.debug.print("fps {d:.1}  worst frame {d:.2} ms  verts {d}  quads {d}  slots {d}/{d}  pos {d:.1} {d:.1} {d:.1}  yaw {d:.3} pitch {d:.3}  {s} {s} speed {d:.0}  lodsw {d}\n", .{
                 fps_now,
                 @as(f64, @floatFromInt(worst_ns)) / 1e6,
                 ring_v,
                 ring_idx / 6,
+                drawn_slots_last,
+                ring_live,
                 player.position.x,
                 player.position.y,
                 player.position.z,

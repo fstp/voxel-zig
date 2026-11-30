@@ -173,6 +173,49 @@ pub fn fieldAt(edits: []const Edit, p: Vec3) f32 {
     return editField(edits, p.x, p.y, p.z, p.y - heightAt(p.x, p.z));
 }
 
+/// Water depth at world column `(x, z)` taking sphere edits into account. Without overlapping
+/// edits this reduces to `max(SEA_LEVEL - heightAt(x, z), 0)`. A shoreline carve below sea level
+/// floods with water; an additive mound raised above sea level dries out.
+pub fn waterDepthAt(edits: []const Edit, x: f32, z: f32) f32 {
+    const h = heightAt(x, z);
+    if (edits.len == 0) return @max(SEA_LEVEL - h, 0.0);
+    var hits_column = false;
+    var min_bottom = h;
+    for (edits) |e| {
+        const dx = x - e.x;
+        const dz = z - e.z;
+        const reach = e.r + 0.5;
+        if (dx * dx + dz * dz <= reach * reach) {
+            hits_column = true;
+            if (!e.add) min_bottom = @min(min_bottom, e.y - e.r);
+        }
+    }
+    if (!hits_column) return @max(SEA_LEVEL - h, 0.0);
+    const f_sea = editField(edits, x, SEA_LEVEL, z, SEA_LEVEL - h);
+    if (f_sea <= 0.0) return 0.0;
+
+    // March downward from sea level until the SDF enters solid ground, then bisect.
+    const floor_y = @max(@min(h, min_bottom) - 1.0, 0.0);
+    var prev_y: f32 = SEA_LEVEL;
+    var y: f32 = SEA_LEVEL - @max(f_sea, 0.25);
+    while (y > floor_y) {
+        const f = editField(edits, x, y, z, y - h);
+        if (f <= 0.0) {
+            var hi = prev_y;
+            var lo = y;
+            var it: u8 = 0;
+            while (it < 5) : (it += 1) {
+                const mid = 0.5 * (lo + hi);
+                if (editField(edits, x, mid, z, mid - h) <= 0.0) lo = mid else hi = mid;
+            }
+            return @max(SEA_LEVEL - 0.5 * (lo + hi), 0.0);
+        }
+        prev_y = y;
+        y -= @max(f, 0.25);
+    }
+    return @max(SEA_LEVEL - floor_y, 0.0);
+}
+
 /// Sphere-trace the field from the eye. The SDF is 1-Lipschitz for the base height field and the
 /// sphere edits, so a march step of the current value cannot skip the surface.
 pub fn raycastField(edits: []const Edit, origin: Vec3, dir: Vec3, max_dist: f32) ?Vec3 {
@@ -635,4 +678,47 @@ pub fn diagnoseMesh(
         "diag closure: {d} edges, open {d} (once {d}, more {d}; outer {d}, interior {d}), nan verts {d}, first interior open ({d:.3},{d:.3},{d:.3})\n",
         .{ cl.edges, cl.open, cl.once, cl.more, cl.open_outer, cl.open_interior, cl.nan_verts, cl.first_interior[0], cl.first_interior[1], cl.first_interior[2] },
     );
+}
+
+test "waterDepthAt matches heightAt without edits and reflects shore carve and fill" {
+    // Pick a dry point just above sea level and a wet point below sea level.
+    var dry_x: f32 = 0;
+    var dry_z: f32 = 0;
+    var found_dry = false;
+    var wet_x: f32 = 0;
+    var wet_z: f32 = 0;
+    var found_wet = false;
+    var iz: i32 = -128;
+    while (iz <= 128 and (!found_dry or !found_wet)) : (iz += 4) {
+        var ix: i32 = -128;
+        while (ix <= 128 and (!found_dry or !found_wet)) : (ix += 4) {
+            const x: f32 = @floatFromInt(ix);
+            const z: f32 = @floatFromInt(iz);
+            const h = heightAt(x, z);
+            if (!found_dry and h > SEA_LEVEL + 0.5 and h < SEA_LEVEL + 2.0) {
+                dry_x = x;
+                dry_z = z;
+                found_dry = true;
+            }
+            if (!found_wet and h < SEA_LEVEL - 0.5 and h > SEA_LEVEL - 2.0) {
+                wet_x = x;
+                wet_z = z;
+                found_wet = true;
+            }
+        }
+    }
+    try std.testing.expect(found_dry and found_wet);
+
+    // No edits: agrees with heightAt.
+    try std.testing.expectEqual(@as(f32, 0.0), waterDepthAt(&.{}, dry_x, dry_z));
+    try std.testing.expectApproxEqAbs(SEA_LEVEL - heightAt(wet_x, wet_z), waterDepthAt(&.{}, wet_x, wet_z), 1e-4);
+
+    // Carve a 3 m sphere at sea level on dry ground: water floods in (~3 m deep).
+    const carve = [_]Edit{.{ .x = dry_x, .y = SEA_LEVEL, .z = dry_z, .r = 3.0, .add = false }};
+    const carved_depth = waterDepthAt(&carve, dry_x, dry_z);
+    try std.testing.expect(carved_depth > 2.5 and carved_depth < 3.5);
+
+    // Add a 3 m sphere at sea level in shallow water: ground rises above sea level (depth 0).
+    const fill = [_]Edit{.{ .x = wet_x, .y = SEA_LEVEL, .z = wet_z, .r = 3.0, .add = true }};
+    try std.testing.expectEqual(@as(f32, 0.0), waterDepthAt(&fill, wet_x, wet_z));
 }

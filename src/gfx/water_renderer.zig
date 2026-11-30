@@ -457,9 +457,29 @@ pub const WaterRenderer = struct {
 
     /// Builds the sea tile for one terrain cell into its slot: the depth walk plus one upload.
     /// 129x129 vertices at 12 bytes is 200 KB, about 0.3 ms, and it runs while the cell is still a
-    /// neighbour - never under the player.
-    pub fn buildTile(self: *WaterRenderer, slot: usize, min_x: f32, min_z: f32, size: f32) void {
+    /// neighbour - never under the player. Respects sphere `edits` so a carved shoreline floods and
+    /// an added mound dries out.
+    pub fn buildTile(self: *WaterRenderer, slot: usize, edits: []const dcw.Edit, min_x: f32, min_z: f32, size: f32) void {
         if (slot >= TILES) return;
+        // Pre-filter edits that can touch this tile so unaffected tiles run the fast heightAt path.
+        var local_buf: [64]dcw.Edit = undefined;
+        var local_len: usize = 0;
+        var overflow = false;
+        for (edits) |e| {
+            const reach = e.r + 1.0;
+            if (e.x + reach >= min_x and e.x - reach <= min_x + size and
+                e.z + reach >= min_z and e.z - reach <= min_z + size)
+            {
+                if (local_len < local_buf.len) {
+                    local_buf[local_len] = e;
+                    local_len += 1;
+                } else {
+                    overflow = true;
+                    break;
+                }
+            }
+        }
+        const tile_edits = if (overflow) edits else local_buf[0..local_len];
         const step = size / @as(f32, @floatFromInt(GRID));
         self.last_depth_max = 0;
         self.last_depth_bad = 0;
@@ -469,9 +489,8 @@ pub const WaterRenderer = struct {
                 const fz: f32 = @floatFromInt(j);
                 const x = min_x + fx * step;
                 const z = min_z + fz * step;
-                const raw = dcw.SEA_LEVEL - dcw.heightAt(x, z);
-                if (!std.math.isFinite(raw) or raw < -1e6) self.last_depth_bad += 1;
-                const depth = @max(raw, 0.0);
+                const depth = dcw.waterDepthAt(tile_edits, x, z);
+                if (!std.math.isFinite(depth) or depth < -1e6) self.last_depth_bad += 1;
                 if (depth > self.last_depth_max) self.last_depth_max = depth;
                 self.verts[j * VERTS + i] = .{
                     fx / @as(f32, @floatFromInt(GRID)),
@@ -496,7 +515,8 @@ pub const WaterRenderer = struct {
         }
         gl.BindBuffer(gl.ARRAY_BUFFER, self.vbo[slot]);
         gl.BufferData(gl.ARRAY_BUFFER, @intCast(self.verts.len * @sizeOf([3]f32)), self.verts.ptr, gl.STREAM_DRAW);
-        self.counts[slot] = self.indices.len;
+        // Skip drawing all-land tiles where no vertex is below sea level.
+        self.counts[slot] = if (self.last_depth_max >= 0.02) self.indices.len else 0;
         self.tile_min_x[slot] = min_x;
         self.tile_min_z[slot] = min_z;
         self.tile_size[slot] = size;
@@ -602,7 +622,7 @@ pub const WaterRenderer = struct {
 
     /// Draws one tile at the origin its depths were built for.
     pub fn drawTile(self: *WaterRenderer, slot: usize) void {
-        if (slot >= TILES or !self.tile_ready[slot] or self.vao[slot] == 0) return;
+        if (slot >= TILES or !self.tile_ready[slot] or self.vao[slot] == 0 or self.counts[slot] == 0) return;
         self.shader.setFloat("u_min_x", self.tile_min_x[slot]);
         self.shader.setFloat("u_min_z", self.tile_min_z[slot]);
         self.shader.setFloat("u_size", self.tile_size[slot]);
@@ -610,9 +630,10 @@ pub const WaterRenderer = struct {
         gl.DrawElements(gl.TRIANGLES, @intCast(self.counts[slot]), gl.UNSIGNED_INT, 0);
     }
 
-    /// After the last tile: blend off, so the passes that follow start from the same state.
+    /// After the last tile: blend off and unbind VAO, so the passes that follow start from clean state.
     pub fn drawEnd(self: *WaterRenderer) void {
         _ = self;
+        gl.BindVertexArray(0);
         gl.Disable(gl.BLEND);
     }
 };

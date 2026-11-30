@@ -33,6 +33,7 @@ pub const world = struct {
     pub const heightfield_ao = @import("world/heightfield_ao.zig");
     pub const foliage_animation = @import("world/foliage_animation.zig");
     pub const blade_stream = @import("world/blade_stream.zig");
+    pub const patch_ring = @import("world/patch_ring.zig");
 };
 
 pub const player = struct {
@@ -71,6 +72,7 @@ test {
     _ = @import("world/sun.zig");
     _ = @import("world/foliage_animation.zig");
     _ = @import("world/blade_stream.zig");
+    _ = @import("world/patch_ring.zig");
     _ = @import("player/dc_player.zig");
     _ = @import("gfx/prop_renderer.zig");
     _ = @import("gfx/glb.zig");
