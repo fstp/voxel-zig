@@ -13,7 +13,7 @@ const stb = @import("stb.zig");
 
 /// Resident patch slots. `VOXEL_RING=1` keeps a 3x3 ring of these alive; the legacy single-patch
 /// path uses slots 0 and 1 as its two mesh sides.
-pub const RING_SLOTS: usize = 9;
+pub const RING_SLOTS_MODULE: usize = 9;
 
 const ground_jpg = @embedFile("../assets/textures/ground_grass.jpg");
 const ground_patch_jpg = @embedFile("../assets/textures/ground_patch.jpg");
@@ -511,6 +511,10 @@ const fragment_src: [:0]const u8 =
 
 /// Owns the terrain program and its VAO/VBO/EBO. One instance per window.
 pub const DcRenderer = struct {
+    /// How many resident patches this renderer can hold at once (see the module-level
+    /// `RING_SLOTS`). Exposed through the type so the app can assert its ring fits.
+    pub const RING_SLOTS: usize = RING_SLOTS_MODULE;
+
     /// Atmosphere for the aerial-perspective composite (ADR 0072): the sky's zenith colour in
     /// display space, and the distance veil that dissolves the patch edge. Set per frame.
     atmos_zenith: Vec3 = .{ .x = 0.30, .y = 0.45, .z = 0.70 },
@@ -544,6 +548,7 @@ pub const DcRenderer = struct {
     cap_v: [RING_SLOTS]usize = @splat(0),
     cap_i: [RING_SLOTS]usize = @splat(0),
     counts: [RING_SLOTS]usize = @splat(0),
+    vcounts: [RING_SLOTS]usize = @splat(0),
     front: usize = 0,
     /// One 64x64 heightfield-AO map per slot, with the patch origin it covers. A ring slot drawn
     /// with another patch's AO map is lit by a bake from up to 512 m away.
@@ -997,6 +1002,16 @@ pub const DcRenderer = struct {
 
     pub fn setSlotCount(self: *DcRenderer, slot: usize, n: usize) void {
         if (slot < RING_SLOTS) self.counts[slot] = n;
+    }
+
+    /// Vertices actually in the slot. Not derivable from the index count (the mesher shares
+    /// vertices between quads), and the HUD reports the real number.
+    pub fn setSlotVertexCount(self: *DcRenderer, slot: usize, n: usize) void {
+        if (slot < RING_SLOTS) self.vcounts[slot] = n;
+    }
+
+    pub fn slotVerts(self: *const DcRenderer, slot: usize) usize {
+        return if (slot < RING_SLOTS) self.vcounts[slot] else 0;
     }
 
     pub fn slotCount(self: *const DcRenderer, slot: usize) usize {
