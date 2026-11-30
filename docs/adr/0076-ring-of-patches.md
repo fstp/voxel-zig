@@ -51,6 +51,18 @@ never rebuild the one under him.
   props), and it is the next visible artefact to fix.
 - VRAM: nine slots of ~4.4 MB vertices plus 4 KB of AO each, ~40 MB.
 
+## 15.36b - one sea tile per cell
+
+The sea took the same treatment. It used to be a single 256 m grid, double-buffered through the
+terrain swap: rebuilt every 32 m, dead reckoned against the terrain origin, and absent beyond
+128 m from the camera. Now every resident cell carries its own tile in the water renderer slot with
+the same index - `buildTile` does the depth walk when the cell is meshed, `drawTile` binds that
+tile's own origin, and `ringSync` drops the tile of a cell that leaves the ring.
+
+Nothing about the sea is rebuilt while the player is on it any more, so the 15.35 class of bug (a
+plane drawn at one origin with another origin's depths) is now structurally impossible: there is no
+swap to keep in step. 12 tiles built over a 480 m coastal flight, all with clean depth ranges.
+
 ## Alternatives rejected
 
 - **A larger single patch** (512 m): the same rebuild-every-32-m pop, four times the vertices

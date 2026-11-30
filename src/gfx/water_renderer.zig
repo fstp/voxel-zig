@@ -20,6 +20,8 @@ const ShadowRenderer = @import("shadow_renderer.zig").ShadowRenderer;
 // per vertex, so this is the resolution that fits the frame budget: 96 -> ~9 ms, 128 -> ~16 ms,
 // 160 -> ~24 ms of hitch. Spreading it over frames like the terrain mesher does is the real fix.
 const GRID: usize = 128;
+/// Tiles resident at once: one per terrain ring slot (dc_renderer.RING_SLOTS).
+pub const TILES: usize = 9;
 const VERTS: usize = GRID + 1;
 
 const vertex_src =
@@ -390,35 +392,23 @@ pub const WaterRenderer = struct {
     /// what found the banding (it was the shore-foam sine, not the waves).
     debug_term: f32 = 0,
     shader: Shader,
-    /// Two slots: the draw reads `front` while the upload fills the other one, so a patch can be
-    /// streamed in slices without ever showing a half-written grid (ADR 0057).
-    vao: [2]u32 = .{ 0, 0 },
-    vbo: [2]u32 = .{ 0, 0 },
-    front: usize = 0,
-    /// Vertices already uploaded into the back slot for the current patch.
-    upload_cursor: usize = 0,
-    /// Vertices per call. 97x97 is 9,409 vertices, so 2,048 lands the whole grid in five frames.
-    slice_verts: usize = 2048,
+    /// One tile per resident terrain patch (task 15.36b, ADR 0076). A tile is the sea over the same
+    /// 256 m cell as the terrain slot with the same index, built once when that cell is meshed. The
+    /// player moving never rebuilds a tile, so there is no swap frame to keep in step: the plane and
+    /// the depths it carries are the same ones that were built with the ground under them.
+    vao: [TILES]u32 = @splat(0),
+    vbo: [TILES]u32 = @splat(0),
+    counts: [TILES]usize = @splat(0),
+    tile_min_x: [TILES]f32 = @splat(0),
+    tile_min_z: [TILES]f32 = @splat(0),
+    tile_size: [TILES]f32 = @splat(0),
+    tile_ready: [TILES]bool = @splat(false),
     ebo: u32 = 0,
     verts: [][3]f32,
     indices: []u32,
-    built_min_x: f32 = -1e30,
-    built_min_z: f32 = -1e30,
-    built_size: f32 = 0,
-    dirty: bool = true,
-    /// Origin and size of the grid the FRONT buffer was built for. The draw uses these, not the
-    /// caller's current patch, so the plane and the depths it carries can never disagree - the
-    /// failure mode that made the sea sit in the wrong place (or discard itself to nothing) for a
-    /// frame or, with a stale upload cursor, for every patch after the second.
-    front_min_x: f32 = -1e30,
-    front_min_z: f32 = -1e30,
-    front_size: f32 = 0,
-    /// The back slot holds a complete grid, waiting for the swap frame to promote it.
-    back_ready: bool = false,
-    /// One-shot diagnostics: depth range and non-finite count of the last grid.
+    /// One-shot diagnostics: depth range and non-finite count of the last tile built.
     last_depth_max: f32 = 0,
     last_depth_bad: usize = 0,
-    mismatch_reported: bool = false,
 
     pub fn init() !WaterRenderer {
         // The aerial-perspective helpers live in one shared snippet, spliced in after #version.
@@ -453,7 +443,7 @@ pub const WaterRenderer = struct {
     }
 
     pub fn deinit(self: *WaterRenderer) void {
-        for (0..2) |i| {
+        for (0..TILES) |i| {
             if (self.vao[i] != 0) gl.DeleteVertexArrays(1, @ptrCast(&self.vao[i]));
             if (self.vbo[i] != 0) gl.DeleteBuffers(1, @ptrCast(&self.vbo[i]));
         }
@@ -465,11 +455,11 @@ pub const WaterRenderer = struct {
         self.shader.deinit();
     }
 
-    /// Rebuilds the grid when the patch moves. `min_x`/`min_z` are the patch's world minima.
-    /// Build the sea grid for a patch. Split from the upload so the CPU half can run while the
-    /// swap frame is still ahead of us (ADR 0042): the depth walk is a heightAt() per vertex.
-    pub fn buildPatch(self: *WaterRenderer, min_x: f32, min_z: f32, size: f32) void {
-        if (self.built_size == size and self.built_min_x == min_x and self.built_min_z == min_z) return;
+    /// Builds the sea tile for one terrain cell into its slot: the depth walk plus one upload.
+    /// 129x129 vertices at 12 bytes is 200 KB, about 0.3 ms, and it runs while the cell is still a
+    /// neighbour - never under the player.
+    pub fn buildTile(self: *WaterRenderer, slot: usize, min_x: f32, min_z: f32, size: f32) void {
+        if (slot >= TILES) return;
         const step = size / @as(f32, @floatFromInt(GRID));
         self.last_depth_max = 0;
         self.last_depth_bad = 0;
@@ -490,39 +480,12 @@ pub const WaterRenderer = struct {
                 };
             }
         }
-        self.built_min_x = min_x;
-        self.built_min_z = min_z;
-        self.built_size = size;
-        self.dirty = true;
-        // The whole grid was replaced on the CPU: the upload starts from vertex 0 in the back slot.
-        // Leaving this to the first allocation of each slot meant the second rebuild into a slot
-        // found the cursor already at the end, uploaded nothing and cleared `dirty` - the sea then
-        // kept the depths of a patch two moves back while being drawn at the new origin.
-        self.upload_cursor = 0;
-        std.debug.print("water: grid ({d:.0},{d:.0}) {d:.0} m, depth 0..{d:.1} m, {d} bad\n", .{
-            min_x, min_z, size, self.last_depth_max, self.last_depth_bad,
-        });
-    }
-
-    /// Upload whatever `buildPatch` produced. Idempotent: the swap frame calls it, and a frame in
-    /// which nothing changed costs one branch.
-    pub fn uploadPatch(self: *WaterRenderer) void {
-        if (!self.dirty) return;
-        const back = 1 - self.front;
-        const total = self.verts.len;
-        if (self.upload_cursor >= total) {
-            // Would have been a silent no-op that clears `dirty`: the sea keeps an old patch's
-            // depths while the terrain moves. `buildPatch` resets the cursor, so this is a bug.
-            std.debug.print("water: upload SKIPPED, cursor already at {d}/{d}\n", .{ self.upload_cursor, total });
-            self.dirty = false;
-            return;
-        }
-        if (self.vao[back] == 0) {
-            gl.GenVertexArrays(1, @ptrCast(&self.vao[back]));
-            gl.GenBuffers(1, @ptrCast(&self.vbo[back]));
+        if (self.vao[slot] == 0) {
+            gl.GenVertexArrays(1, @ptrCast(&self.vao[slot]));
+            gl.GenBuffers(1, @ptrCast(&self.vbo[slot]));
             if (self.ebo == 0) gl.GenBuffers(1, @ptrCast(&self.ebo));
-            gl.BindVertexArray(self.vao[back]);
-            gl.BindBuffer(gl.ARRAY_BUFFER, self.vbo[back]);
+            gl.BindVertexArray(self.vao[slot]);
+            gl.BindBuffer(gl.ARRAY_BUFFER, self.vbo[slot]);
             gl.BindBuffer(gl.ELEMENT_ARRAY_BUFFER, self.ebo);
             gl.BufferData(gl.ELEMENT_ARRAY_BUFFER, @intCast(self.indices.len * @sizeOf(u32)), self.indices.ptr, gl.STATIC_DRAW);
             gl.EnableVertexAttribArray(0);
@@ -530,55 +493,33 @@ pub const WaterRenderer = struct {
             gl.EnableVertexAttribArray(1);
             gl.VertexAttribPointer(1, 1, gl.FLOAT, gl.FALSE, @sizeOf([3]f32), @sizeOf([2]f32));
             gl.BindVertexArray(0);
-            // Allocate the whole slot once; slices then append into existing storage.
-            gl.BindBuffer(gl.ARRAY_BUFFER, self.vbo[back]);
-            gl.BufferData(gl.ARRAY_BUFFER, @intCast(total * @sizeOf([3]f32)), null, gl.STREAM_DRAW);
-            self.upload_cursor = 0;
         }
-        if (self.upload_cursor < total) {
-            const end = @min(total, self.upload_cursor + self.slice_verts);
-            const count = end - self.upload_cursor;
-            gl.BindBuffer(gl.ARRAY_BUFFER, self.vbo[back]);
-            gl.BufferSubData(
-                gl.ARRAY_BUFFER,
-                @intCast(self.upload_cursor * @sizeOf([3]f32)),
-                @intCast(count * @sizeOf([3]f32)),
-                self.verts.ptr + self.upload_cursor,
-            );
-            self.upload_cursor = end;
-            // Complete, but do NOT draw from it yet: the terrain patch this grid belongs to is not
-            // on screen until the swap frame promotes it (see commitPending).
-            if (self.upload_cursor >= total) self.back_ready = true;
-        }
-        if (self.upload_cursor >= total) self.dirty = false;
+        gl.BindBuffer(gl.ARRAY_BUFFER, self.vbo[slot]);
+        gl.BufferData(gl.ARRAY_BUFFER, @intCast(self.verts.len * @sizeOf([3]f32)), self.verts.ptr, gl.STREAM_DRAW);
+        self.counts[slot] = self.indices.len;
+        self.tile_min_x[slot] = min_x;
+        self.tile_min_z[slot] = min_z;
+        self.tile_size[slot] = size;
+        self.tile_ready[slot] = true;
+        std.debug.print("water: tile {d} at ({d:.0},{d:.0}) {d:.0} m, depth 0..{d:.1} m, {d} bad\n", .{
+            slot, min_x, min_z, size, self.last_depth_max, self.last_depth_bad,
+        });
     }
 
-    /// True when a complete grid is waiting for the swap frame.
-    pub fn ready(self: *const WaterRenderer) bool {
-        return self.back_ready;
+    pub fn tileReady(self: *const WaterRenderer, slot: usize) bool {
+        return slot < TILES and self.tile_ready[slot];
     }
 
-    /// Promotes the uploaded grid to the front slot. Called from the terrain swap, so the sea plane,
-    /// its depths and the terrain under it change in the same frame.
-    pub fn commitPending(self: *WaterRenderer) void {
-        if (!self.back_ready) return;
-        self.front = 1 - self.front;
-        self.front_min_x = self.built_min_x;
-        self.front_min_z = self.built_min_z;
-        self.front_size = self.built_size;
-        self.back_ready = false;
-        self.mismatch_reported = false;
-        std.debug.print("water: grid ({d:.0},{d:.0}) committed to the front slot\n", .{ self.front_min_x, self.front_min_z });
+    /// Clears a tile's slot so it is not drawn after its terrain cell is evicted.
+    pub fn dropTile(self: *WaterRenderer, slot: usize) void {
+        if (slot >= TILES) return;
+        self.tile_ready[slot] = false;
+        self.counts[slot] = 0;
     }
 
-    /// Build and upload in one call, for the startup path.
-    pub fn ensurePatch(self: *WaterRenderer, min_x: f32, min_z: f32, size: f32) void {
-        self.buildPatch(min_x, min_z, size);
-        self.uploadPatch();
-        self.commitPending();
-    }
-
-    pub fn draw(
+    /// Every water uniform except the tile origin; call once per frame, then `drawTile` for each
+    /// resident tile.
+    pub fn drawBegin(
         self: *WaterRenderer,
         view_projection: Mat4,
         view: Mat4,
@@ -591,9 +532,6 @@ pub const WaterRenderer = struct {
         fog_height: f32,
         fog_base: f32,
         time: f32,
-        min_x: f32,
-        min_z: f32,
-        size: f32,
         shadow: *ShadowRenderer,
         zenith: Vec3,
         horizon: Vec3,
@@ -605,8 +543,6 @@ pub const WaterRenderer = struct {
         scene_tex: u32,
         refract_on: bool,
     ) void {
-        if (self.vao[self.front] == 0) return;
-
         gl.Enable(gl.DEPTH_TEST);
         gl.DepthMask(gl.TRUE);
         gl.Enable(gl.BLEND);
@@ -615,19 +551,6 @@ pub const WaterRenderer = struct {
         self.shader.use();
         self.shader.setMat4("u_view_proj", view_projection.m);
         self.shader.setMat4("u_view_rot", view.m);
-        self.shader.setFloat("u_min_x", self.front_min_x);
-        self.shader.setFloat("u_min_z", self.front_min_z);
-        self.shader.setFloat("u_size", self.front_size);
-        // The plane is drawn at the origin its front grid was BUILT for, never at whatever patch the
-        // caller is on. A mismatch here is the "sea slides, then vanishes while streaming" symptom:
-        // new depths under an old origin (or the reverse) discards the surface where the other patch
-        // is land. Report it once instead of letting it look like a shader bug.
-        if (!self.mismatch_reported and (min_x != self.front_min_x or min_z != self.front_min_z or size != self.front_size)) {
-            self.mismatch_reported = true;
-            std.debug.print("water: DRAW MISMATCH - asked for ({d:.0},{d:.0}) {d:.0} m, front grid built for ({d:.0},{d:.0}) {d:.0} m\n", .{
-                min_x, min_z, size, self.front_min_x, self.front_min_z, self.front_size,
-            });
-        }
         self.shader.setFloat("u_sea", dcw.SEA_LEVEL);
         self.shader.setVec3("u_eye", .{ eye.x, eye.y, eye.z });
         self.shader.setVec3("u_sun_dir", .{ sun_dir.x, sun_dir.y, sun_dir.z });
@@ -675,8 +598,21 @@ pub const WaterRenderer = struct {
             gl.BindTexture(gl.TEXTURE_2D, reflection_tex);
             self.shader.setInt("u_reflection", 0);
         }
-        gl.BindVertexArray(self.vao[self.front]);
-        gl.DrawElements(gl.TRIANGLES, @intCast(self.indices.len), gl.UNSIGNED_INT, 0);
+    }
+
+    /// Draws one tile at the origin its depths were built for.
+    pub fn drawTile(self: *WaterRenderer, slot: usize) void {
+        if (slot >= TILES or !self.tile_ready[slot] or self.vao[slot] == 0) return;
+        self.shader.setFloat("u_min_x", self.tile_min_x[slot]);
+        self.shader.setFloat("u_min_z", self.tile_min_z[slot]);
+        self.shader.setFloat("u_size", self.tile_size[slot]);
+        gl.BindVertexArray(self.vao[slot]);
+        gl.DrawElements(gl.TRIANGLES, @intCast(self.counts[slot]), gl.UNSIGNED_INT, 0);
+    }
+
+    /// After the last tile: blend off, so the passes that follow start from the same state.
+    pub fn drawEnd(self: *WaterRenderer) void {
+        _ = self;
         gl.Disable(gl.BLEND);
     }
 };

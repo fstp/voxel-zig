@@ -1027,12 +1027,13 @@ pub fn main(init: std.process.Init) !void {
     shadow.enabled = shadows_enabled;
     {
         const t0 = nowNsIo(io);
-        water.ensurePatch(
-            @floatFromInt(patch_origin * @as(i32, @intCast(CHUNK))),
-            @floatFromInt(patch_origin_z * @as(i32, @intCast(CHUNK))),
+        water.buildTile(
+            renderer.front,
+            @floatFromInt(seed_x * @as(i32, @intCast(CHUNK))),
+            @floatFromInt(seed_z * @as(i32, @intCast(CHUNK))),
             @floatFromInt(PATCH * @as(i32, @intCast(CHUNK))),
         );
-        std.debug.print("water: patch grid built in {d:.1} ms\n", .{@as(f64, @floatFromInt(nowNsIo(io) - t0)) / 1e6});
+        std.debug.print("water: tile built in {d:.1} ms\n", .{@as(f64, @floatFromInt(nowNsIo(io) - t0)) / 1e6});
     }
     // VOXEL_DC_FIND_WATER=1: name the deepest water in the patch, so a water test does not have to
     // guess coordinates. One-off diagnostic, two seconds of scanning at startup.
@@ -1367,6 +1368,9 @@ pub fn main(init: std.process.Init) !void {
         const ring_base_z = @divFloor(want_z, PATCH) * PATCH;
         ring_progress: {
             ringSync(&ring, ring_base_x, ring_base_z, PATCH, RING_R, player.position.x, player.position.z);
+            for (ring, 0..) |c, si| {
+                if (c.state == .empty) water.dropTile(si);
+            }
             if (ring_build) |b| {
                 const inside = ring[b].state != .empty and
                     ring[b].px >= ring_base_x - RING_R * PATCH and ring[b].px <= ring_base_x + RING_R * PATCH and
@@ -1413,6 +1417,14 @@ pub fn main(init: std.process.Init) !void {
             if (ring_cursor >= PATCH * PATCH) {
                 renderer.setSlotCount(s, next_idx.items.len);
                 renderer.setSlotVertexCount(s, next_verts.items.len);
+                // The sea over the same cell, in the tile with the same index: it shares the terrain
+                // slot's life, so nothing is rebuilt when the player moves (15.36b).
+                water.buildTile(
+                    s,
+                    @floatFromInt(ring[s].px * @as(i32, @intCast(CHUNK))),
+                    @floatFromInt(ring[s].pz * @as(i32, @intCast(CHUNK))),
+                    @floatFromInt(PATCH * @as(i32, @intCast(CHUNK))),
+                );
                 if (ao_enabled) {
                     const mx: f32 = @floatFromInt(ring[s].px * @as(i32, @intCast(CHUNK)));
                     const mz: f32 = @floatFromInt(ring[s].pz * @as(i32, @intCast(CHUNK)));
@@ -1516,21 +1528,8 @@ pub fn main(init: std.process.Init) !void {
                 });
             }
 
-            // The sea grid is the last off-frame job: props first (they set the blockers the grid
-            // reads), then the grid itself, which the swap picks up with commitPending(). The AO
-            // bake now travels with the ring slot, so there is none to do here (15.36).
-            if (props_ready and !water_pending_done) {
-                const wt = nowNsIo(io);
-                water.buildPatch(
-                    @floatFromInt(pending_x * @as(i32, @intCast(CHUNK))),
-                    @floatFromInt(pending_z * @as(i32, @intCast(CHUNK))),
-                    @floatFromInt(PATCH * @as(i32, @intCast(CHUNK))),
-                );
-                water_pending_done = true;
-                std.debug.print("water: grid built off-frame in {d:.2} ms\n", .{@as(f64, @floatFromInt(nowNsIo(io) - wt)) / 1e6});
-            }
 
-            if (pending_cursor >= PATCH * PATCH and stream.pendingCount() == 0 and stream.job == null and props_ready and ao_pending_done and water.ready() and ringReady(&ring, ring_base_x, ring_base_z)) {
+            if (pending_cursor >= PATCH * PATCH and stream.pendingCount() == 0 and stream.job == null and props_ready and ao_pending_done and ringReady(&ring, ring_base_x, ring_base_z)) {
                 const swap_t = nowNsIo(io);
                 // Complete: swap the buffers and upload both at once. Uploading is the only part that
                 // must not be interrupted, and it is ~2 MB of vertex data.
@@ -1544,9 +1543,6 @@ pub fn main(init: std.process.Init) !void {
                 const t_flip = nowNsIo(io);
                 patch_origin = pending_x;
                 patch_origin_z = pending_z;
-                // The sea grid flips in the same statement block as the terrain origin, so the water
-                // plane, its depths and the ground under it change on one frame (15.35).
-                water.commitPending();
                 const t_ao = nowNsIo(io);
                 // DIAGNOSTIC (VOXEL_PRE_SWAP_FINISH=1): drain the queue before the water upload. If the
                 // upload then costs ~0, the "water stall" is queue depth from the previous frame, not
@@ -1698,10 +1694,6 @@ pub fn main(init: std.process.Init) !void {
                 });
             }
         }
-        // Water streams a bounded slice per frame while a patch is pending: the swap frame used to
-        // submit the whole grid at once, which cost 4-5 ms of CPU wait (ADR 0057).
-        water.uploadPatch();
-
         if (shadow.enabled) {
             shadow.update(camera.position, player.forward(), lighting.sun_dir);
             for (0..2) |ci| {
@@ -1923,7 +1915,7 @@ renderer.drawBegin(
             (init.environ_map.get("VOXEL_WATER").?.len > 0 and init.environ_map.get("VOXEL_WATER").?[0] != '0');
         if (water_on) {
         q_water.begin();
-        water.draw(
+        water.drawBegin(
             vp,
             camera.view(),
             camera.position,
@@ -1935,9 +1927,6 @@ renderer.drawBegin(
             fog_height,
             fog_base,
             water_clock,
-            @floatFromInt(patch_origin * @as(i32, @intCast(CHUNK))),
-            @floatFromInt(patch_origin_z * @as(i32, @intCast(CHUNK))),
-            @floatFromInt(PATCH * @as(i32, @intCast(CHUNK))),
             &shadow,
             ramp.zenith,
             ramp.horizon,
@@ -1949,6 +1938,11 @@ renderer.drawBegin(
             scene_tex,
             water_refract,
         );
+        for (0..RING_N) |si| {
+            if (ring[si].state != .ready and ring[si].state != .stale) continue;
+            water.drawTile(si);
+        }
+        water.drawEnd();
 
         q_water.end();
         }
