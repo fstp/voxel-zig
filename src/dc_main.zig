@@ -532,6 +532,13 @@ pub fn main(init: std.process.Init) !void {
         if (RING_N != vz.gfx.DcRenderer.RING_SLOTS) @compileError("ring size and renderer slots disagree");
     }
     var ring: [RING_N]RingCell = @splat(.{});
+    // Props per resident cell, and their union - what is drawn. Trees, rocks, snow and shore are
+    // world-anchored instances, so a union of nine cells is one instance list, not nine draws
+    // (15.36c).
+    var ring_props: [RING_N]scatter_mod.Scatter = @splat(.{});
+    var ring_props_built: [RING_N]bool = @splat(false);
+    var props_union: scatter_mod.Scatter = .{};
+    var props_union_dirty = true;
     var ring_build: ?usize = null;
     var ring_cursor: i32 = 0;
     var ring_up_v: usize = 0;
@@ -1369,7 +1376,13 @@ pub fn main(init: std.process.Init) !void {
         ring_progress: {
             ringSync(&ring, ring_base_x, ring_base_z, PATCH, RING_R, player.position.x, player.position.z);
             for (ring, 0..) |c, si| {
-                if (c.state == .empty) water.dropTile(si);
+                if (c.state != .empty) continue;
+                water.dropTile(si);
+                if (ring_props_built[si]) {
+                    ring_props[si].deinit(alloc);
+                    ring_props_built[si] = false;
+                    props_union_dirty = true;
+                }
             }
             if (ring_build) |b| {
                 const inside = ring[b].state != .empty and
@@ -1431,6 +1444,25 @@ pub fn main(init: std.process.Init) !void {
                     ao_work = try vz.world.heightfield_ao.build(alloc, mx, mz, @floatFromInt(PATCH * @as(i32, @intCast(CHUNK))));
                     renderer.uploadAo(s, ao_work.?, mx, mz, @floatFromInt(PATCH * @as(i32, @intCast(CHUNK))));
                 }
+                // Props for this cell, kept with the slot. Built here rather than at the swap so a
+                // tree is already standing when its ground enters the ring.
+                {
+                    const pt = nowNsIo(io);
+                    ring_props[s].deinit(alloc);
+                    ring_props[s] = try scatter_mod.buildProps(
+                        alloc,
+                        edits.items,
+                        @floatFromInt(ring[s].px * @as(i32, @intCast(CHUNK))),
+                        @floatFromInt(ring[s].pz * @as(i32, @intCast(CHUNK))),
+                        @floatFromInt(PATCH * @as(i32, @intCast(CHUNK))),
+                    );
+                    ring_props_built[s] = true;
+                    props_union_dirty = true;
+                    std.debug.print("ring: props for ({d},{d}) {d} trees, {d} rocks in {d:.1} ms\n", .{
+                        ring[s].px, ring[s].pz, ring_props[s].trees.items.len, ring_props[s].rocks.items.len,
+                        @as(f64, @floatFromInt(nowNsIo(io) - pt)) / 1e6,
+                    });
+                }
                 ring[s].state = .ready;
                 ring_build = null;
                 var live: usize = 0;
@@ -1439,6 +1471,56 @@ pub fn main(init: std.process.Init) !void {
                 }
                 std.debug.print("ring: patch ({d},{d}) into slot {d}, {d} verts, {d}/{d} resident\n", .{ ring[s].px, ring[s].pz, s, next_verts.items.len, live, RING_N });
             }
+        }
+        // The drawn prop set is the union of the resident cells: rebuilt when a cell lands or is
+        // evicted, not per frame. ~3600 instances for a full ring, one upload.
+        if (props_union_dirty) {
+            props_union_dirty = false;
+            props_union.deinit(alloc);
+            props_union = .{};
+            var cells: usize = 0;
+            for (0..RING_N) |si| {
+                if (!ring_props_built[si]) continue;
+                const c = ring[si];
+                if (c.state != .ready and c.state != .stale) continue;
+                try props_union.trees.appendSlice(alloc, ring_props[si].trees.items);
+                try props_union.bushes.appendSlice(alloc, ring_props[si].bushes.items);
+                try props_union.rocks.appendSlice(alloc, ring_props[si].rocks.items);
+                try props_union.snow.appendSlice(alloc, ring_props[si].snow.items);
+                try props_union.shore.appendSlice(alloc, ring_props[si].shore.items);
+                cells += 1;
+            }
+            // VOXEL_PROP_YCHECK=1: props are placed from the height field; the mesh is the DC
+            // surface, which can disagree with it. A rock whose Y is far from the field is either
+            // misplaced (wrong cell origin) or the surface under it is missing.
+            if (init.environ_map.get("VOXEL_PROP_YCHECK") != null) {
+                var bad: usize = 0;
+                var worst: f32 = 0;
+                var wx: f32 = 0;
+                var wy: f32 = 0;
+                var wz: f32 = 0;
+                for (props_union.rocks.items) |r| {
+                    const d = @abs(r.pos[1] - dcw.heightAt(r.pos[0], r.pos[2]));
+                    if (d > 2.0) bad += 1;
+                    if (d > worst) {
+                        worst = d;
+                        wx = r.pos[0];
+                        wy = r.pos[1];
+                        wz = r.pos[2];
+                    }
+                }
+                std.debug.print("prop ycheck: {d}/{d} rocks more than 2 m off the field, worst {d:.2} m at ({d:.0},{d:.0}) y {d:.1} field {d:.1}\n", .{
+                    bad, props_union.rocks.items.len, worst, wx, wz, wy, dcw.heightAt(wx, wz),
+                });
+            }
+            props.uploadRocks(alloc, props_union.rocks.items);
+            props.uploadBushes(props_union.bushes.items);
+            props.uploadSnow(props_union.snow.items);
+            props.uploadShore(props_union.shore.items);
+            std.debug.print("props: union of {d} cells - {d} trees, {d} rocks, {d} bushes, {d} snow, {d} shore\n", .{
+                cells, props_union.trees.items.len, props_union.rocks.items.len,
+                props_union.bushes.items.len, props_union.snow.items.len, props_union.shore.items.len,
+            });
         }
         if (!pending and (want_x != patch_origin or want_z != patch_origin_z)) {
             pending = true;
@@ -1560,10 +1642,6 @@ pub fn main(init: std.process.Init) !void {
                 q_swprops.begin();
                 {
                     const dropped = stream.commit(alloc);
-                    props.uploadRocks(alloc, scatter.rocks.items);
-                    props.uploadBushes(scatter.bushes.items);
-                    props.uploadSnow(scatter.snow.items);
-                    props.uploadShore(scatter.shore.items);
                     const pmx = @as(f32, @floatFromInt(patch_origin * @as(i32, @intCast(CHUNK)))) + 128.0;
                     const pmz = @as(f32, @floatFromInt(patch_origin_z * @as(i32, @intCast(CHUNK)))) + 128.0;
                     grass.field_centre = .{ pmx, pmz };
@@ -1703,7 +1781,7 @@ pub fn main(init: std.process.Init) !void {
                     if (ring[si].state != .ready and ring[si].state != .stale) continue;
                     renderer.drawDepthSlot(si, shadow.vp[ci], renderer.slotCount(si));
                 }
-                props.drawTreesDepth(shadow.vp[ci], water_clock, scatter.trees.items, camera.position);
+                props.drawTreesDepth(shadow.vp[ci], water_clock, props_union.trees.items, camera.position);
                 props.drawRocksDepth(shadow.vp[ci], water_clock, camera.position);
                 props.drawBushesDepth(shadow.vp[ci], water_clock, camera.position);
                 props.drawSnowDepth(shadow.vp[ci], water_clock, camera.position);
@@ -1850,7 +1928,7 @@ renderer.drawBegin(
         }
         q_grass.end();
         q_props.begin();
-        if (!hide_trees) props.drawTrees(vp, camera.position, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow, scatter.trees.items);
+        if (!hide_trees) props.drawTrees(vp, camera.position, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow, props_union.trees.items);
         if (!hide_rocks) props.drawRocksWithHero(alloc, vp, camera.position, player.forward(), lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow);
         if (!hide_bushes) props.drawBushes(vp, camera.position, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow);
         if (!hide_snow) props.drawSnow(vp, camera.position, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow);
@@ -1892,7 +1970,7 @@ renderer.drawBegin(
                 if (ring[si].state != .ready and ring[si].state != .stale) continue;
                 renderer.drawSlot(si, renderer.slotCount(si));
             }
-            props.drawTrees(vp_r, eye_r, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow, scatter.trees.items);
+            props.drawTrees(vp_r, eye_r, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow, props_union.trees.items);
             props.drawRocksWithHero(alloc, vp_r, eye_r, player.forward(), lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow);
             props.drawBushes(vp_r, eye_r, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow);
             props.drawSnow(vp_r, eye_r, lighting.sun_dir, lighting.sun_colour, lighting.ambient_sky, lighting.ambient_ground, fog_col, fog_sun, fog_density, fog_height, fog_base, water_clock, &shadow);

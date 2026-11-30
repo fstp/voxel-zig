@@ -63,6 +63,23 @@ Nothing about the sea is rebuilt while the player is on it any more, so the 15.3
 plane drawn at one origin with another origin's depths) is now structurally impossible: there is no
 swap to keep in step. 12 tiles built over a 480 m coastal flight, all with clean depth ranges.
 
+## 15.36c - props across the ring
+
+Props were rebuilt for the pending patch and uploaded at the swap, so they stopped at 128 m while
+the ground ran to 768 m. Each cell now keeps its own prop set and the drawn set is their union.
+
+- `ring_props[slot]` is built in the ring build loop, after the mesh, the AO bake and the sea tile
+  (5.2 ms per cell), and freed when the cell leaves the ring.
+- The union is rebuilt only when a cell lands or is evicted: one instance upload for the whole
+  ring (~3600 instances, 8 cells at the spawn).
+- The centre patch's scatter still builds the blade field's blocker index; it no longer owns what
+  is drawn.
+- Grass stays centre-bound and already fades to nothing at 72-96 m (`ACTIVE_RADIUS` 96, fade 24),
+  far inside the 256 m cell, so there was no meadow edge to fix.
+
+Cost: 46.0 fps / worst 22.6 ms at the 4K spawn panorama, against 47.5 / 21.8 before. A 200 m tree
+cut measured identical (46.0 either way) and was dropped.
+
 ## Alternatives rejected
 
 - **A larger single patch** (512 m): the same rebuild-every-32-m pop, four times the vertices
